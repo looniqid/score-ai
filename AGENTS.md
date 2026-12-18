@@ -12,6 +12,7 @@ A local CPU-first web application for **lightweight single-instrument audio tran
 
 1. **Lock Python Version**: The backend MUST use a **Python 3.11** virtual environment. Do NOT upgrade to 3.12+ (`basic-pitch` 0.4.0 officially supports up to Python 3.11).
 2. **No TensorFlow**: Audio-to-MIDI MUST use `basic-pitch[onnx]` (ONNX Runtime on CPU). Never install or depend on `tensorflow`.
+   * **Windows + Python 3.11 caveat**: `basic-pitch==0.4.0`'s wheel metadata declares `tensorflow` as a hard dependency on this platform even though the ONNX inference path never imports it (all TF imports are guarded; the ONNX model ships inside the wheel). Install it as `python -m pip install --no-deps basic-pitch==0.4.0` plus the explicit non-TF runtime dependencies listed in `backend/requirements.txt`. `pip check` complaining about the missing `tensorflow` requirement is expected and harmless.
 3. **Never Load `.mid` Directly in `alphaTab`**: `alphaTab` does not natively import raw MIDI files. The **Single Source of Truth** for backend output, frontend rendering, and LLM editing MUST be plain-text **`alphaTex`**.
 4. **Do Not Delete Existing Architecture or Dependencies**: Only modify files explicitly requested by the current task. Do not remove validation logic, simplify state management, or swap core libraries without approval.
 5. **Model Routing & Security**:

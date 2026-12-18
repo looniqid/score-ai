@@ -4,3 +4,23 @@ pydantic>=2.8.0,<3.0.0
 python-dotenv>=1.0.1,<2.0.0
 pytest>=8.0.0,<9.0.0
 httpx>=0.27.0,<1.0.0
+
+# --- Step 2: CPU audio transcription dependencies (NO TensorFlow) ---
+# NOTE: On Windows + Python 3.11 the basic-pitch==0.4.0 wheel metadata declares
+# tensorflow as a hard dependency even though the ONNX inference path never
+# imports it. Install it with --no-deps plus the explicit non-TF runtime deps
+# listed below:
+#   python -m pip install --no-deps basic-pitch==0.4.0
+#   python -m pip install librosa mir_eval "resampy<0.4.3,>=0.2.2" scikit-learn scipy onnxruntime pretty_midi tuttut yt-dlp
+# `pip check` complaining about the missing tensorflow requirement is expected.
+librosa>=0.11.0
+mir_eval>=0.8.0
+resampy>=0.4.2,<0.4.3
+scikit-learn>=1.5.0
+scipy>=1.11.0
+onnxruntime>=1.18.0
+pretty_midi>=0.2.10
+tuttut==0.0.7
+yt-dlp>=2024.1.1
+# basic-pitch==0.4.0 is intentionally NOT listed as a plain requirement here;
+# use the --no-deps command above to install it without pulling TensorFlow.
