@@ -66,3 +66,182 @@ def get_basic_pitch_min_note_length_ms() -> float:
         return float(os.getenv("BASIC_PITCH_MIN_NOTE_LENGTH_MS", "127.7"))
     except ValueError:
         return 127.7
+
+
+# --- Step 3.3: conversion quality tuning -----------------------------------
+
+
+def get_min_note_duration_s() -> float:
+    """Converter ghost-note duration threshold in seconds (env MIN_NOTE_DURATION_S, default 0.09)."""
+    try:
+        return max(0.0, float(os.getenv("MIN_NOTE_DURATION_S", "0.09")))
+    except ValueError:
+        return 0.09
+
+
+def get_min_note_velocity() -> int:
+    """Converter ghost-note velocity threshold 0-127 (env MIN_NOTE_VELOCITY, default 20)."""
+    try:
+        return max(0, min(127, int(float(os.getenv("MIN_NOTE_VELOCITY", "20")))))
+    except ValueError:
+        return 20
+
+
+def get_same_pitch_merge_gap_ms() -> float:
+    """Same-pitch fragment merge gap in ms (env SAME_PITCH_MERGE_GAP_MS, default 60)."""
+    try:
+        return max(0.0, float(os.getenv("SAME_PITCH_MERGE_GAP_MS", "60")))
+    except ValueError:
+        return 60.0
+
+
+def get_max_chord_voices() -> int:
+    """Maximum simultaneous chord voices per beat (env MAX_CHORD_VOICES, default 6)."""
+    try:
+        return max(1, min(6, int(float(os.getenv("MAX_CHORD_VOICES", "6")))))
+    except ValueError:
+        return 6
+
+
+def get_max_chord_fret_span() -> int:
+    """Maximum fret span within one chord, open strings excluded (env MAX_CHORD_FRET_SPAN, default 5)."""
+    try:
+        return max(0, min(22, int(float(os.getenv("MAX_CHORD_FRET_SPAN", "5")))))
+    except ValueError:
+        return 5
+
+
+def get_bpm_preferred_min() -> int:
+    """Preferred minimum estimated BPM before half-time folding (env BPM_PREFERRED_MIN, default 55).
+
+    55 keeps slow songs (e.g. 63 BPM) from being doubled into 125-126 BPM
+    by the half-time folding step; only truly extreme estimates are folded.
+    """
+    try:
+        return max(20, int(float(os.getenv("BPM_PREFERRED_MIN", "55"))))
+    except ValueError:
+        return 55
+
+
+def get_bpm_preferred_max() -> int:
+    """Preferred maximum estimated BPM before double-time folding (env BPM_PREFERRED_MAX, default 160)."""
+    try:
+        return max(40, int(float(os.getenv("BPM_PREFERRED_MAX", "160"))))
+    except ValueError:
+        return 160
+
+
+# --- Step 3.4: harmonic overtone suppression --------------------------------
+
+
+def get_overtone_filter_enabled() -> bool:
+    """Whether weak +12/+19 semitone overtones are dropped (env OVERTONE_FILTER_ENABLED, default true)."""
+    raw = os.getenv("OVERTONE_FILTER_ENABLED", "true").strip().lower()
+    return raw not in ("0", "false", "no", "off")
+
+
+def get_overtone_onset_window_ms() -> float:
+    """Overtone onset window in ms (env OVERTONE_ONSET_WINDOW_MS, default 50)."""
+    try:
+        return max(0.0, float(os.getenv("OVERTONE_ONSET_WINDOW_MS", "50")))
+    except ValueError:
+        return 50.0
+
+
+def get_overtone_velocity_ratio() -> float:
+    """Overtone velocity ratio 0-1.5 (env OVERTONE_VELOCITY_RATIO, default 0.85).
+
+    A higher note at exactly +12 or +19 semitones is dropped only when its
+    velocity is at or below ``ratio`` times the lower note's velocity. The
+    clamp allows tuning up to 1.5 (also drop nearly-equal-velocity ghosts).
+    """
+    try:
+        return max(0.0, min(1.5, float(os.getenv("OVERTONE_VELOCITY_RATIO", "0.85"))))
+    except ValueError:
+        return 0.85
+
+
+def get_overtone_sustain_velocity_ratio() -> float:
+    """Delayed-sustain overtone velocity ratio 0-1.5 (env OVERTONE_SUSTAIN_VELOCITY_RATIO, default 1.0).
+
+    A higher note at exactly +12/+19/+24 semitones that starts *while the
+    fundamental is still sounding* (past the onset window, strictly inside
+    its span) is dropped when its velocity is at or below ``ratio`` times
+    the fundamental's velocity. If real octave melody notes over long bass
+    sustains get clipped, lower this (e.g. 0.7-0.85).
+    """
+    try:
+        return max(0.0, min(1.5, float(os.getenv("OVERTONE_SUSTAIN_VELOCITY_RATIO", "1.0"))))
+    except ValueError:
+        return 1.0
+
+
+# --- Step 3.4b: lead melody extraction ----------------------------------------
+
+
+def get_lead_cluster_window_ms() -> float:
+    """Lead-melody onset clustering window in ms (env LEAD_CLUSTER_WINDOW_MS, default 50).
+
+    Notes whose onsets fall within this window are treated as one strummed
+    chord / rolled arpeggio smear during lead extraction. The 50 ms default
+    is tight enough that fast ornaments (hammer-ons, slides, pull-offs)
+    survive as separate notes while rolled arpeggio smears still collapse
+    onto their melody note.
+    """
+    try:
+        return max(0.0, float(os.getenv("LEAD_CLUSTER_WINDOW_MS", "50")))
+    except ValueError:
+        return 50.0
+
+
+def get_drop_high_out_of_range_notes() -> bool:
+    """Drop (not octave-fold) notes above the guitar range in the audio path (env DROP_HIGH_OUT_OF_RANGE_NOTES, default true).
+
+    On transcribed guitar audio, pitches above MIDI 86 (fret 22) are almost
+    always +12/+19/+24 overtone artifacts; octave-folding them down would
+    inject wrong pitches, so the audio-transcription path drops them with a
+    warning instead. Direct MIDI uploads keep octave folding.
+    """
+    raw = os.getenv("DROP_HIGH_OUT_OF_RANGE_NOTES", "true").strip().lower()
+    return raw not in ("0", "false", "no", "off")
+
+
+def get_max_guitar_fret_audio() -> int:
+    """Maximum normal fret kept on the audio transcription path (env MAX_GUITAR_FRET_AUDIO, default 22).
+
+    The high E string open is MIDI 64, so ``64 + max_fret`` is the audio
+    path's upper pitch ceiling (fret 12 -> MIDI 76, fret 22 -> MIDI 86).
+    The default 22 keeps high-position solos intact; lower it (e.g. 12 or
+    15) to drop high-fret ghost/overtone artifacts with a warning count.
+    Direct ``.mid``/``.midi`` uploads are unaffected and always keep the
+    full 0-22 fret range with octave folding.
+    """
+    try:
+        return max(0, min(22, int(float(os.getenv("MAX_GUITAR_FRET_AUDIO", "22")))))
+    except ValueError:
+        return 22
+
+
+def get_save_debug_midi_dir() -> str | None:
+    """Optional directory for raw basic-pitch MIDI debug exports (env SAVE_DEBUG_MIDI_DIR, default disabled).
+
+    When set, the audio transcription path saves basic-pitch's raw,
+    unfiltered ``PrettyMIDI`` to ``<dir>/<sanitized title stem>_raw.mid``
+    before any cleanup/filtering runs, so missed notes can be traced to
+    basic-pitch itself rather than the converter's heuristic rules.
+    Whitespace-only values are treated as unset.
+    """
+    raw = (os.getenv("SAVE_DEBUG_MIDI_DIR") or "").strip()
+    return raw or None
+
+
+# --- Step 3.5: direct MIDI upload limit --------------------------------------
+
+
+def get_max_midi_upload_bytes() -> int:
+    """Maximum accepted .mid/.midi upload size in bytes (env MAX_MIDI_UPLOAD_MB, default 10)."""
+    try:
+        mb = float(os.getenv("MAX_MIDI_UPLOAD_MB", "10"))
+    except ValueError:
+        mb = 10.0
+    return int(max(1.0, mb) * 1024 * 1024)

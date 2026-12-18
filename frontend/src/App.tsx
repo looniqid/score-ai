@@ -1,18 +1,48 @@
 import { useCallback, useEffect, useState } from 'react';
 import { ScoreViewer } from './components/ScoreViewer';
-import { fetchMockScore, type MockScoreResponse } from './services/api';
+import { UploadPanel, stripExtension } from './components/UploadPanel';
+import {
+  fetchMockScore,
+  transcribeAudio,
+  type MockScoreResponse,
+  type TranscribeParams,
+} from './services/api';
+
+/** Unified score shape fed into the ScoreViewer (mock or transcription). */
+interface ScoreData {
+  alphatex: string;
+  title?: string;
+  bpm?: number;
+  time_signature: string;
+  instrument: string;
+  source: 'mock' | 'transcription';
+}
+
+function mockToScoreData(mock: MockScoreResponse): ScoreData {
+  return {
+    alphatex: mock.alphatex,
+    title: mock.title,
+    bpm: mock.bpm,
+    time_signature: mock.time_signature,
+    instrument: mock.instrument,
+    source: 'mock',
+  };
+}
 
 export default function App() {
-  const [score, setScore] = useState<MockScoreResponse | null>(null);
+  const [score, setScore] = useState<ScoreData | null>(null);
   const [loading, setLoading] = useState(true);
+  const [transcribing, setTranscribing] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [warnings, setWarnings] = useState<string[]>([]);
 
   const loadSample = useCallback(async () => {
     setLoading(true);
     setError(null);
+    setWarnings([]);
     try {
       const data = await fetchMockScore();
-      setScore(data);
+      setScore(mockToScoreData(data));
     } catch (err) {
       const message =
         err instanceof Error ? err.message : 'Failed to load mock score.';
@@ -26,6 +56,33 @@ export default function App() {
     void loadSample();
   }, [loadSample]);
 
+  const handleTranscribe = useCallback(async (params: TranscribeParams) => {
+    setTranscribing(true);
+    setError(null);
+    setWarnings([]);
+    try {
+      const data = await transcribeAudio(params);
+      const title = params.file ? stripExtension(params.file.name) : 'Untitled';
+      setScore({
+        alphatex: data.alphatex,
+        title,
+        bpm: data.bpm,
+        time_signature: data.time_signature,
+        instrument: data.instrument,
+        source: 'transcription',
+      });
+      setWarnings(data.warnings);
+    } catch (err) {
+      const message =
+        err instanceof Error ? err.message : 'Transcription failed.';
+      setError(message);
+    } finally {
+      setTranscribing(false);
+    }
+  }, []);
+
+  const busy = loading || transcribing;
+
   return (
     <div className="min-h-screen bg-slate-50 text-slate-900">
       <header className="border-b border-slate-200 bg-white">
@@ -35,12 +92,18 @@ export default function App() {
               Score-AI
             </h1>
             <p className="text-xs text-slate-500">
-              Step 1 Scaffold — Static alphaTex Rendering &amp; Playback Verification
+              Audio → alphaTex Transcription &amp; Practice Player
             </p>
           </div>
-          <span className="rounded-full bg-emerald-50 px-3 py-1 text-xs font-medium text-emerald-700 ring-1 ring-emerald-200">
-            Mock Sample Mode
-          </span>
+          {score?.source === 'transcription' ? (
+            <span className="rounded-full bg-indigo-50 px-3 py-1 text-xs font-medium text-indigo-700 ring-1 ring-indigo-200">
+              Transcription Ready
+            </span>
+          ) : (
+            <span className="rounded-full bg-emerald-50 px-3 py-1 text-xs font-medium text-emerald-700 ring-1 ring-emerald-200">
+              Mock Sample Mode
+            </span>
+          )}
         </div>
       </header>
 
@@ -51,13 +114,29 @@ export default function App() {
           </div>
         )}
 
+        {warnings.length > 0 && (
+          <div className="rounded-lg border border-amber-200 bg-amber-50 p-4 text-sm text-amber-800">
+            <p className="font-medium">Transcription notes:</p>
+            <ul className="mt-1 list-inside list-disc space-y-0.5">
+              {warnings.map((warning) => (
+                <li key={warning}>{warning}</li>
+              ))}
+            </ul>
+          </div>
+        )}
+
+        <UploadPanel
+          onSubmit={(params) => void handleTranscribe(params)}
+          transcribing={transcribing}
+        />
+
         <ScoreViewer
           alphatex={score?.alphatex ?? ''}
           title={score?.title}
           bpm={score?.bpm}
           timeSignature={score?.time_signature}
           onReload={() => void loadSample()}
-          loading={loading}
+          loading={busy}
         />
 
         {score && (
@@ -74,3 +153,4 @@ export default function App() {
     </div>
   );
 }
+

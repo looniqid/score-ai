@@ -13,10 +13,27 @@ import re
 from pathlib import Path
 from typing import Optional
 
+import pretty_midi
+
 from app.config import (
     get_basic_pitch_frame_threshold,
     get_basic_pitch_min_note_length_ms,
     get_basic_pitch_onset_threshold,
+    get_bpm_preferred_max,
+    get_bpm_preferred_min,
+    get_drop_high_out_of_range_notes,
+    get_lead_cluster_window_ms,
+    get_max_chord_fret_span,
+    get_max_chord_voices,
+    get_max_guitar_fret_audio,
+    get_min_note_duration_s,
+    get_min_note_velocity,
+    get_overtone_filter_enabled,
+    get_overtone_onset_window_ms,
+    get_overtone_sustain_velocity_ratio,
+    get_overtone_velocity_ratio,
+    get_save_debug_midi_dir,
+    get_same_pitch_merge_gap_ms,
 )
 from app.services.alphatex_validator import validate_alphatex
 from app.services.midi_to_alphatex import ConversionResult, convert_midi_to_alphatex
@@ -52,6 +69,10 @@ def reset_model_cache() -> None:
 
 _TITLE_CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
 _TITLE_MAX_LEN = 100
+# Characters that are unsafe in Windows/POSIX filenames (on top of the
+# control characters, quotes, and backslashes already removed by
+# ``sanitize_title``).
+_FILENAME_UNSAFE_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 
 
 def sanitize_title(title: str) -> str:
@@ -68,6 +89,39 @@ def sanitize_title(title: str) -> str:
     return cleaned[:_TITLE_MAX_LEN] or "Untitled"
 
 
+def _debug_midi_filename(title: str) -> str:
+    """Filesystem-safe ``<stem>_raw.mid`` name for a debug MIDI export."""
+    stem = _FILENAME_UNSAFE_RE.sub("_", title or "").strip().strip("._")
+    return (stem or "debug") + "_raw.mid"
+
+
+def _save_debug_midi(
+    midi_data: pretty_midi.PrettyMIDI, title: str
+) -> tuple[Path | None, str | None]:
+    """Persist the raw, unfiltered basic-pitch MIDI for offline inspection.
+
+    Returns ``(path, None)`` on success, ``(None, reason)`` on failure, and
+    ``(None, None)`` when ``SAVE_DEBUG_MIDI_DIR`` is unset. The caller must
+    invoke this *before* any converter cleanup runs, so the file reflects
+    exactly what basic-pitch detected. Never raises: the debug export is
+    diagnostic only and must not fail a transcription.
+    """
+    debug_dir = get_save_debug_midi_dir()
+    if debug_dir is None:
+        return None, None
+    try:
+        target_dir = Path(debug_dir)
+        target_dir.mkdir(parents=True, exist_ok=True)
+        path = target_dir / _debug_midi_filename(title)
+        midi_data.write(str(path))
+        return path, None
+    except Exception as exc:
+        return None, (
+            f"SAVE_DEBUG_MIDI_DIR is set but the raw MIDI debug export "
+            f"failed: {exc}"
+        )
+
+
 def transcribe_wav(
     wav_path: Path | str,
     *,
@@ -76,23 +130,31 @@ def transcribe_wav(
     instrument: str = "guitar",
     quantize: str = "16th",
     title: str = "Untitled",
-    min_note_duration_s: float = 0.06,
+    min_note_duration_s: Optional[float] = None,
     use_tuttut: bool = True,
+    mode: str = "full",
 ) -> ConversionResult:
     """Transcribe a mono 22050 Hz WAV into validated alphaTex.
 
     Args:
         wav_path: Path to the normalized WAV file.
-        bpm: Target tempo; ``None`` = estimate from the MIDI tempo map.
+        bpm: Target tempo; ``None`` = estimated from note onsets (librosa
+            beat tracking) with fallback to the MIDI tempo map.
         time_signature: Target time signature like ``"4/4"``.
         instrument: ``"guitar"`` or ``"piano"``.
         quantize: ``"8th"`` or ``"16th"`` quantization grid.
         title: Score title used for the ``\\title`` header.
-        min_note_duration_s: Ghost-note filter threshold in seconds.
+        min_note_duration_s: Ghost-note filter threshold in seconds;
+            ``None`` = use the ``MIN_NOTE_DURATION_S`` env default.
         use_tuttut: Try tuttut's Viterbi fingering optimization for guitar.
+        mode: ``"full"`` multi-voice arrangement or ``"lead"`` single-note
+            melody extraction.
 
     Returns:
-        A ``ConversionResult`` whose alphaTex passed the validator.
+        A ``ConversionResult`` whose alphaTex passed the validator. When
+        ``SAVE_DEBUG_MIDI_DIR`` is configured, the raw unfiltered
+        basic-pitch MIDI is saved there first and the export path (or its
+        failure reason) is appended to ``warnings``.
 
     Raises:
         ValueError: For invalid caller-supplied parameters (mapped to 422).
@@ -116,16 +178,129 @@ def transcribe_wav(
     except Exception as exc:
         raise TranscriptionError(f"ONNX transcription failed: {exc}") from exc
 
+    # Raw debug export (SAVE_DEBUG_MIDI_DIR): saved before ANY converter
+    # filtering so missed notes can be attributed to basic-pitch itself
+    # instead of the heuristic cleanup rules.
+    debug_path, debug_error = _save_debug_midi(midi_data, title)
+
+    result = convert_midi_to_validated_alphatex(
+        midi_data,
+        bpm=bpm,
+        time_signature=time_signature,
+        instrument=instrument,
+        quantize=quantize,
+        title=title,
+        min_note_duration_s=min_note_duration_s,
+        use_tuttut=use_tuttut,
+        mode=mode,
+    )
+    if debug_path is not None:
+        result.warnings.append(
+            f"Saved raw unfiltered basic-pitch MIDI to {debug_path} "
+            "for debugging (SAVE_DEBUG_MIDI_DIR)."
+        )
+    if debug_error is not None:
+        result.warnings.append(debug_error)
+    return result
+
+
+def convert_midi_to_validated_alphatex(
+    midi: pretty_midi.PrettyMIDI | str | Path,
+    *,
+    bpm: Optional[int] = None,
+    time_signature: str = "4/4",
+    instrument: str = "guitar",
+    quantize: str = "16th",
+    title: str = "Untitled",
+    min_note_duration_s: Optional[float] = None,
+    use_tuttut: bool = True,
+    mode: str = "full",
+    overtone_filter_enabled: Optional[bool] = None,
+    drop_high_out_of_range: Optional[bool] = None,
+    max_fret_audio: Optional[int] = None,
+) -> ConversionResult:
+    """Convert a PrettyMIDI object (or ``.mid`` path) into validated alphaTex.
+
+    This is the shared conversion + validation stage of the pipeline: it
+    applies the environment-tuned quality knobs (ghost/velocity filters,
+    overtone suppression, chord limits, BPM folding range, mode) and gates the
+    result with the deterministic ``alphatex_validator``. Used both by
+    :func:`transcribe_wav` (after ONNX transcription) and by the direct
+    ``.mid``/``.midi`` upload path, which skips ffmpeg and basic-pitch.
+
+    Args:
+        overtone_filter_enabled: ``None`` (default) follows the
+            ``OVERTONE_FILTER_ENABLED`` env setting (the audio/basic-pitch
+            path, where faint +12/+19/+24 ghosts are transcription
+            artifacts). The direct MIDI upload path passes ``False``:
+            intentional soft octave voicings in clean MIDI files must
+            never be deleted.
+        drop_high_out_of_range: ``None`` (default) follows the
+            ``DROP_HIGH_OUT_OF_RANGE_NOTES`` env setting (the audio path,
+            where pitches above the guitar range are overtone artifacts
+            and are dropped instead of octave-folded). The direct MIDI
+            upload path passes ``False``: intentional high notes in clean
+            MIDI files are real and are octave-folded into range.
+        max_fret_audio: Optional upper fret ceiling (high E string) for the
+            audio path. ``None`` (default) resolves to the
+            ``MAX_GUITAR_FRET_AUDIO`` env setting -- but only when
+            high-note dropping is enabled, so the direct MIDI upload path
+            (``drop_high_out_of_range=False``) never drops high-fret notes
+            and keeps octave folding. An explicit integer overrides the env
+            value.
+
+    Raises:
+        ValueError: For invalid caller-supplied parameters (mapped to 422).
+        TranscriptionError: For internal conversion failures or output that
+            fails validation.
+    """
+    title = sanitize_title(title)
+    apply_overtone_filter = (
+        get_overtone_filter_enabled()
+        if overtone_filter_enabled is None
+        else overtone_filter_enabled
+    )
+    apply_drop_high = (
+        get_drop_high_out_of_range_notes()
+        if drop_high_out_of_range is None
+        else drop_high_out_of_range
+    )
+    # The audio fret ceiling only bites when high notes are being dropped
+    # (the audio-path behavior); the direct MIDI upload path keeps octave
+    # folding and is never affected by MAX_GUITAR_FRET_AUDIO.
+    apply_max_fret_audio = (
+        max_fret_audio
+        if max_fret_audio is not None
+        else (get_max_guitar_fret_audio() if apply_drop_high else None)
+    )
     try:
         result = convert_midi_to_alphatex(
-            midi_data,
+            midi,
             bpm=bpm,
             time_signature=time_signature,
             instrument=instrument,
             quantize=quantize,
             title=title,
-            min_note_duration_s=min_note_duration_s,
+            min_note_duration_s=(
+                min_note_duration_s
+                if min_note_duration_s is not None
+                else get_min_note_duration_s()
+            ),
+            min_note_velocity=get_min_note_velocity(),
+            same_pitch_merge_gap_s=get_same_pitch_merge_gap_ms() / 1000.0,
+            max_chord_voices=get_max_chord_voices(),
+            max_chord_fret_span=get_max_chord_fret_span(),
+            bpm_preferred_min=get_bpm_preferred_min(),
+            bpm_preferred_max=get_bpm_preferred_max(),
             use_tuttut=use_tuttut,
+            mode=mode,
+            overtone_filter_enabled=apply_overtone_filter,
+            overtone_onset_window_s=get_overtone_onset_window_ms() / 1000.0,
+            overtone_velocity_ratio=get_overtone_velocity_ratio(),
+            overtone_sustain_velocity_ratio=get_overtone_sustain_velocity_ratio(),
+            lead_cluster_window_s=get_lead_cluster_window_ms() / 1000.0,
+            max_fret_audio=apply_max_fret_audio,
+            drop_high_out_of_range=apply_drop_high,
         )
     except ValueError:
         # Invalid caller-supplied parameters (bpm, time signature, ...).

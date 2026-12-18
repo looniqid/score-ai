@@ -61,9 +61,9 @@ _META_LINE_RE = re.compile(r"^\\([A-Za-z][A-Za-z0-9]*)\s*(.*)$")
 _TITLE_ARG_RE = re.compile(r'^"([^"]*)"$')
 _TS_ARG_RE = re.compile(r"^(\d+)\s+(\d+)$")
 
-_REST_RE = re.compile(r"^r(?:\.(-?\d+))?$")
+_REST_RE = re.compile(r"^r(?:\.(-?\d+))?(?P<effect>\{[^{}]*\})?$")
 _CHORD_RE = re.compile(r"^\((?P<notes>[^()]*)\)(?:\.(?P<dur>-?\d+))?(?P<effect>\{[^{}]*\})?$")
-_TIE_RE = re.compile(r"^-(?:\.(?P<string>\d+))?(?:\.(?P<dur>-?\d+))?$")
+_TIE_RE = re.compile(r"^-(?:\.(?P<string>\d+))?(?:\.(?P<dur>-?\d+))?(?P<effect>\{[^{}]*\})?$")
 _FRETTED_RE = re.compile(
     r"^(?P<fret>\d+)(?:\.(?P<string>\d+))?(?:\.(?P<dur>-?\d+))?(?P<effect>\{[^{}]*\})?$"
 )
@@ -369,11 +369,12 @@ def _parse_beat_token(
     is ``None`` for rests/invalid tokens (the tie check then keeps the
     previous beat's strings).
     """
-    # Rest: r[.duration]
+    # Rest: r[.duration][{effects}]  ({d}/{dd} count as dotted durations)
     m = _REST_RE.match(token)
     if m:
         dur = _resolve_duration(m.group(1), current_duration, where, errors)
-        return Fraction(1, dur), None, mode
+        multiplier = _dot_multiplier(m.group("effect"), where, errors)
+        return Fraction(1, dur) * multiplier, None, mode
 
     # Chord: (note note ...)[.duration][{effects}]
     m = _CHORD_RE.match(token)
@@ -384,12 +385,20 @@ def _parse_beat_token(
             errors.append(f"{where}: empty chord '()'.")
             return Fraction(0), None, mode
         strings: set[int] = set()
+        fretted_count = 0
         chord_mode: str | None = mode
         for inner_token in inner:
             if (im := _FRETTED_INNER_RE.match(inner_token)):
                 fret_s, string_s = int(im.group(1)), int(im.group(2))
                 _check_fretted(fret_s, string_s, f"{where}, note '{inner_token}'", errors)
-                strings.add(string_s)
+                fretted_count += 1
+                if string_s in strings:
+                    errors.append(
+                        f"{where}, note '{inner_token}': duplicate string {string_s}; "
+                        "each string can hold at most one note per beat."
+                    )
+                else:
+                    strings.add(string_s)
                 if chord_mode == "pitched":
                     errors.append(f"{where}: cannot mix fretted note '{inner_token}' with pitched notes.")
                 chord_mode = chord_mode or "fretted"
@@ -401,7 +410,14 @@ def _parse_beat_token(
                     _check_fretted(0, string_s, f"{where}, tie '{inner_token}'", errors)
                     if string_s not in prev_strings:
                         errors.append(f"{where}: tie on string {string_s} has no matching note in the previous beat.")
-                    strings.add(string_s)
+                    fretted_count += 1
+                    if string_s in strings:
+                        errors.append(
+                            f"{where}, tie '{inner_token}': duplicate string {string_s}; "
+                            "each string can hold at most one note per beat."
+                        )
+                    else:
+                        strings.add(string_s)
                 chord_mode = chord_mode or "fretted"
             elif (im := _PITCHED_INNER_RE.match(inner_token)):
                 _note_name_to_pitch(im.group(1), int(im.group(2)), errors, f"{where}, note '{inner_token}'")
@@ -412,6 +428,11 @@ def _parse_beat_token(
                 errors.append(
                     f"{where}: invalid chord note '{inner_token}', expected 'fret.string' or a pitch name like 'c4'."
                 )
+        if fretted_count > MAX_STRING:
+            errors.append(
+                f"{where}: chord has {fretted_count} fretted notes; "
+                f"a {MAX_STRING}-string staff allows at most {MAX_STRING} notes per beat."
+            )
         multiplier = _dot_multiplier(m.group("effect"), where, errors)
         return Fraction(1, dur) * multiplier, frozenset(strings), chord_mode
 
@@ -431,7 +452,8 @@ def _parse_beat_token(
         elif string_s not in prev_strings:
             errors.append(f"{where}: tie on string {string_s} has no matching note in the previous beat.")
         dur = _resolve_duration(m.group("dur"), current_duration, where, errors)
-        return Fraction(1, dur), frozenset({string_s}), mode or "fretted"
+        multiplier = _dot_multiplier(m.group("effect"), where, errors)
+        return Fraction(1, dur) * multiplier, frozenset({string_s}), mode or "fretted"
 
     # Fretted note: fret.string[.duration][{effects}]
     fretted_m = _FRETTED_RE.match(token)

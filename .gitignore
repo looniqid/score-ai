@@ -20,3 +20,6 @@ dist/
 *.mid
 *.midi
 temp/
+
+# Raw MIDI debug exports (SAVE_DEBUG_MIDI_DIR)
+backend/debug_midi/

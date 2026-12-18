@@ -158,3 +158,55 @@ def test_empty_source_is_error() -> None:
 
 def test_trailing_bar_is_accepted() -> None:
     assert validate_alphatex(_guitar("3.2.4 3.2.4 3.2.4 3.2.4 |")).valid
+
+
+# --- Step 3.3: duplicate strings, chord size, dotted ties/rests --------------
+
+
+def test_duplicate_string_in_chord_is_error() -> None:
+    result = validate_alphatex(_guitar("3.2.4 (3.2 0.2).4 3.3.4 3.4.4"))
+    assert not result.valid
+    assert any("duplicate string" in e for e in result.errors)
+
+
+def test_duplicate_tie_strings_in_chord_is_error() -> None:
+    result = validate_alphatex(_guitar("0.6.4 (-.6 -.6).4 3.3.4 3.4.4"))
+    assert not result.valid
+    assert any("duplicate string" in e for e in result.errors)
+
+
+def test_seven_note_fretted_chord_is_error() -> None:
+    result = validate_alphatex(
+        _guitar("(1.1 1.2 1.3 1.4 1.5 1.6 2.1).4 3.3.4 3.4.4 r.4")
+    )
+    assert not result.valid
+    assert any("at most 6" in e for e in result.errors)
+
+
+def test_large_piano_chord_is_still_valid() -> None:
+    # Pitched chords are not string-limited; only fretted chords are.
+    assert validate_alphatex(_piano("(c4 d4 e4 f4 g4 a4 b4).4 c4.4 c4.4 c4.4")).valid
+
+
+def test_mixed_struck_and_tied_chord_is_valid() -> None:
+    assert validate_alphatex(
+        _guitar("0.6.4 (-.6 3.2).4 (-.6 1.3).4 (0.1 2.2).4")
+    ).valid
+
+
+def test_dotted_tie_is_valid_and_counted() -> None:
+    # 1 (quarter) + 1.5 (dotted quarter) + 0.5 (eighth) + 1 (quarter) = 4.
+    assert validate_alphatex(_guitar("3.2.4 -.2.4{d} r.8 3.3.4")).valid
+    result = validate_alphatex(_guitar("3.2.4 -.2.4{d} r.8 3.3.8"))
+    assert not result.valid  # 3.5 quarters != 4
+
+
+def test_dotted_chord_is_valid_and_counted() -> None:
+    assert validate_alphatex(_guitar("(3.5 2.4).4{d} r.8 3.2.4 3.3.4")).valid
+
+
+def test_dotted_rest_is_valid_and_counted() -> None:
+    assert validate_alphatex(_guitar("r.4{d} r.8 3.2.4 3.3.4")).valid
+    result = validate_alphatex(_guitar("r.4{d} r.8 3.2.4"))
+    assert not result.valid  # 3.5 quarters != 4
+

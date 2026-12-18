@@ -2,12 +2,15 @@
 
 Fast tests mock yt-dlp / the transcriber; the marked ``slow`` tests run
 the real ffmpeg + basic-pitch ONNX pipeline on a small synthetic WAV.
+Step 3.4/3.5 tests cover lead-melody mode and direct ``.mid`` uploads
+(which must skip ffmpeg and basic-pitch entirely).
 """
 
 import re
 import shutil
 from pathlib import Path
 
+import pretty_midi
 import pytest
 from conftest import write_melody_wav, write_wav
 from fastapi.testclient import TestClient
@@ -78,6 +81,16 @@ def test_rejects_invalid_quantize() -> None:
     )
     assert response.status_code == 422
     assert response.json()["detail"]["code"] == "invalid_quantize"
+
+
+def test_rejects_invalid_mode() -> None:
+    response = client.post(
+        "/api/transcribe",
+        files={"file": ("a.wav", b"xx", "audio/wav")},
+        data={"mode": "banjo"},
+    )
+    assert response.status_code == 422
+    assert response.json()["detail"]["code"] == "invalid_mode"
 
 
 def test_rejects_unsupported_extension() -> None:
@@ -223,4 +236,163 @@ def test_transcribe_url_end_to_end_with_mocked_download(
     assert re.search(r"\d+\.\d+\.\d+", data["alphatex"]), (
         "expected at least one fretted note in the alphaTex"
     )
+    assert list(tmp_path.glob("score_ai_*")) == []
+
+
+# --- Step 3.5: direct .mid/.midi upload (fast path, no ffmpeg/basic-pitch) ---
+
+
+def _write_midi_file(path: Path, *, chords: bool = False) -> Path:
+    """Write a small synthetic .mid file (C-major run or stacked chords)."""
+    pm = pretty_midi.PrettyMIDI(initial_tempo=90, resolution=480)
+    inst = pretty_midi.Instrument(program=25)
+    spb = 60.0 / 90
+    if chords:
+        for beat in range(4):
+            for pitch in (48, 55, 60):
+                inst.notes.append(
+                    pretty_midi.Note(
+                        velocity=100, pitch=pitch,
+                        start=beat * spb, end=(beat + 1) * spb,
+                    )
+                )
+    else:
+        for i, pitch in enumerate((60, 62, 64, 65)):
+            inst.notes.append(
+                pretty_midi.Note(
+                    velocity=100, pitch=pitch,
+                    start=i * spb, end=(i + 1) * spb,
+                )
+            )
+    pm.instruments.append(inst)
+    pm.write(str(path))
+    return path
+
+
+def test_midi_upload_skips_ffmpeg_and_basic_pitch(
+    tmp_path: Path, monkeypatch
+) -> None:
+    monkeypatch.setenv("TEMP_DIR", str(tmp_path))
+
+    def _must_not_run(*args, **kwargs):
+        raise AssertionError("the .mid fast path must skip ffmpeg + basic-pitch")
+
+    monkeypatch.setattr("app.main.normalize_to_wav", _must_not_run)
+    monkeypatch.setattr("app.main.transcribe_wav", _must_not_run)
+
+    mid = _write_midi_file(tmp_path / "melody.mid")
+    with mid.open("rb") as handle:
+        response = client.post(
+            "/api/transcribe",
+            files={"file": ("melody.mid", handle, "audio/midi")},
+        )
+    assert response.status_code == 200, response.text
+    data = response.json()
+    assert data["instrument"] == "guitar"  # defaults preserved
+    assert data["time_signature"] == "4/4"
+    validation = validate_alphatex(data["alphatex"])
+    assert validation.valid, f"API returned invalid alphaTex: {validation.errors}"
+    assert re.search(r"\d+\.\d+\.\d+", data["alphatex"]), (
+        "expected at least one fretted note in the alphaTex"
+    )
+    # No 'mode' form field sent: backwards-compatible default 'full'.
+    assert not any("Lead melody mode" in w for w in data["warnings"])
+    # Cleanup guarantee identical to the audio path.
+    assert list(tmp_path.glob("score_ai_*")) == []
+
+
+def test_midi_upload_supports_lead_mode(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("TEMP_DIR", str(tmp_path))
+    mid = _write_midi_file(tmp_path / "chords.mid", chords=True)
+    with mid.open("rb") as handle:
+        response = client.post(
+            "/api/transcribe",
+            files={"file": ("chords.mid", handle, "audio/midi")},
+            data={"mode": "lead"},
+        )
+    assert response.status_code == 200, response.text
+    data = response.json()
+    assert any("Lead melody mode" in w for w in data["warnings"])
+    body = data["alphatex"].split(".\n", 1)[1]
+    assert "(" not in body  # clean single-note melody line, no chords
+    validation = validate_alphatex(data["alphatex"])
+    assert validation.valid, f"API returned invalid alphaTex: {validation.errors}"
+    assert list(tmp_path.glob("score_ai_*")) == []
+
+
+def test_corrupted_midi_returns_422(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("TEMP_DIR", str(tmp_path))
+    response = client.post(
+        "/api/transcribe",
+        files={"file": ("broken.mid", b"this is definitely not a midi file", "audio/midi")},
+    )
+    assert response.status_code == 422
+    assert response.json()["detail"]["code"] == "invalid_midi_file"
+    assert list(tmp_path.glob("score_ai_*")) == []
+
+
+def test_oversized_midi_returns_413(monkeypatch) -> None:
+    monkeypatch.setenv("MAX_MIDI_UPLOAD_MB", "1")
+    payload = b"x" * (1024 * 1024 + 100)
+    response = client.post(
+        "/api/transcribe",
+        files={"file": ("big.mid", payload, "audio/midi")},
+    )
+    assert response.status_code == 413
+    assert response.json()["detail"]["code"] == "midi_too_large"
+
+
+def test_midi_upload_bypasses_overtone_suppression(
+    tmp_path: Path, monkeypatch
+) -> None:
+    # A clean MIDI file with a deliberately soft octave voicing (C4 vel 100
+    # + C5 vel 60): the .mid path must NOT run the basic-pitch overtone
+    # filter, so both notes survive as a chord.
+    monkeypatch.setenv("TEMP_DIR", str(tmp_path))
+    pm = pretty_midi.PrettyMIDI(initial_tempo=90, resolution=480)
+    inst = pretty_midi.Instrument(program=25)
+    spb = 60.0 / 90
+    inst.notes.append(
+        pretty_midi.Note(velocity=100, pitch=60, start=0.0, end=spb)
+    )
+    inst.notes.append(
+        pretty_midi.Note(velocity=60, pitch=72, start=0.001, end=spb)
+    )
+    pm.instruments.append(inst)
+    mid = tmp_path / "octaves.mid"
+    pm.write(str(mid))
+    with mid.open("rb") as handle:
+        response = client.post(
+            "/api/transcribe",
+            files={"file": ("octaves.mid", handle, "audio/midi")},
+        )
+    assert response.status_code == 200, response.text
+    data = response.json()
+    assert not any("harmonic overtones" in w for w in data["warnings"])
+    assert "(" in data["alphatex"]  # the soft octave voicing is kept
+    assert list(tmp_path.glob("score_ai_*")) == []
+
+
+def test_oversized_duration_midi_returns_413(tmp_path: Path, monkeypatch) -> None:
+    # A tiny MIDI file encoding a multi-hour timeline must be rejected with
+    # 413 (audio_too_long) instead of hanging the converter.
+    monkeypatch.setenv("TEMP_DIR", str(tmp_path))
+    monkeypatch.setenv("MAX_AUDIO_DURATION_S", "1")
+    pm = pretty_midi.PrettyMIDI(initial_tempo=90, resolution=480)
+    inst = pretty_midi.Instrument(program=25)
+    # 4 beats at 90 BPM ~= 2.7 s, over the 1 s cap.
+    inst.notes.append(
+        pretty_midi.Note(velocity=100, pitch=60, start=0.0, end=4 * 60.0 / 90)
+    )
+    pm.instruments.append(inst)
+    mid = tmp_path / "long.mid"
+    pm.write(str(mid))
+    with mid.open("rb") as handle:
+        response = client.post(
+            "/api/transcribe",
+            files={"file": ("long.mid", handle, "audio/midi")},
+        )
+    assert response.status_code == 413
+    assert response.json()["detail"]["code"] == "audio_too_long"
+    # Cleanup guarantee identical to every other failure path.
     assert list(tmp_path.glob("score_ai_*")) == []

@@ -4,6 +4,7 @@ import uuid
 from pathlib import Path
 from typing import Optional
 
+import pretty_midi
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from starlette.concurrency import run_in_threadpool
@@ -12,6 +13,7 @@ from starlette.responses import JSONResponse
 from app.config import (
     get_cors_origins,
     get_max_audio_duration_s,
+    get_max_midi_upload_bytes,
     get_max_upload_bytes,
     get_temp_dir,
 )
@@ -25,14 +27,20 @@ from app.services.audio_fetcher import (
     AudioFetchError,
     AudioTooLongError,
     FFmpegUnavailableError,
+    InvalidMidiError,
     UnsupportedAudioFormatError,
     download_audio,
     enforce_duration_limit,
+    is_midi_filename,
     normalize_to_wav,
     save_upload,
 )
 from app.services.midi_to_alphatex import ConversionResult
-from app.services.transcriber import TranscriptionError, transcribe_wav
+from app.services.transcriber import (
+    TranscriptionError,
+    convert_midi_to_validated_alphatex,
+    transcribe_wav,
+)
 from app.utils.temp_files import temp_workspace
 
 app = FastAPI(
@@ -86,6 +94,17 @@ def _error(code: str, message: str) -> dict:
     return TranscribeErrorDetail(code=code, message=message).model_dump()
 
 
+def _load_midi_upload(midi_path: Path) -> pretty_midi.PrettyMIDI:
+    """Parse an uploaded ``.mid``/``.midi`` file, rejecting corrupted input."""
+    try:
+        return pretty_midi.PrettyMIDI(str(midi_path))
+    except Exception as exc:
+        raise InvalidMidiError(
+            f"The uploaded MIDI file could not be parsed (corrupted or not a "
+            f"standard MIDI file): {exc}"
+        ) from exc
+
+
 def _run_transcription_pipeline(
     *,
     upload_bytes: bytes,
@@ -95,13 +114,49 @@ def _run_transcription_pipeline(
     time_signature: str,
     instrument: str,
     quantize: str,
+    mode: str,
 ) -> ConversionResult:
     """Synchronous pipeline: fetch -> normalize -> transcribe inside a temp workspace.
 
-    The ``temp_workspace`` context manager removes every intermediate file
+    Uploaded ``.mid``/``.midi`` files take the fast path: ffmpeg and
+    basic-pitch are skipped entirely and the parsed ``PrettyMIDI`` goes
+    straight into the shared converter + validator stage. The
+    ``temp_workspace`` context manager removes every intermediate file
     (upload, yt-dlp download, WAV, MIDI) on both success and failure.
     """
     with temp_workspace(base_dir=get_temp_dir()) as workspace:
+        title = Path(upload_filename).stem or "Untitled"
+        if upload_bytes and is_midi_filename(upload_filename):
+            # Direct MIDI upload: no ffmpeg, no ONNX transcription, and no
+            # overtone suppression (intentional soft octave voicings in a
+            # clean MIDI file are real notes, not transcription artifacts).
+            midi_path = save_upload(upload_bytes, upload_filename, workspace)
+            midi = _load_midi_upload(midi_path)
+            # A tiny malformed MIDI file can encode a multi-hour timeline
+            # that would hang the converter; enforce the same duration cap
+            # as the audio path.
+            end_time = midi.get_end_time()
+            max_duration_s = get_max_audio_duration_s()
+            if end_time > max_duration_s:
+                raise AudioTooLongError(
+                    f"The MIDI file spans {end_time:.0f}s, exceeding the "
+                    f"{max_duration_s:.0f}s limit."
+                )
+            return convert_midi_to_validated_alphatex(
+                midi,
+                bpm=bpm,
+                time_signature=time_signature,
+                instrument=instrument,
+                quantize=quantize,
+                title=title,
+                mode=mode,
+                overtone_filter_enabled=False,
+                # Intentionally high notes in a clean MIDI file are real:
+                # keep octave folding instead of dropping them like the
+                # audio path drops overtone artifacts.
+                drop_high_out_of_range=False,
+            )
+
         max_duration_s = get_max_audio_duration_s()
         if upload_bytes:
             input_path = save_upload(upload_bytes, upload_filename, workspace)
@@ -113,7 +168,6 @@ def _run_transcription_pipeline(
             input_path, workspace, max_duration_s=max_duration_s
         )
         enforce_duration_limit(wav_path, max_duration_s)
-        title = Path(upload_filename).stem or "Untitled"
         return transcribe_wav(
             wav_path,
             bpm=bpm,
@@ -121,6 +175,7 @@ def _run_transcription_pipeline(
             instrument=instrument,
             quantize=quantize,
             title=title,
+            mode=mode,
         )
 
 
@@ -132,8 +187,9 @@ async def transcribe(
     time_signature: str = Form("4/4"),
     instrument: str = Form("guitar"),
     quantize: str = Form("16th"),
+    mode: str = Form("full"),
 ) -> TranscribeResponse:
-    """Transcribe an uploaded audio file or a URL into validated alphaTex."""
+    """Transcribe an uploaded audio/MIDI file or a URL into validated alphaTex."""
     has_file = file is not None
     has_url = bool(url and url.strip())
     if has_file == has_url:
@@ -157,12 +213,29 @@ async def transcribe(
             status_code=422,
             detail=_error("invalid_quantize", "quantize must be '8th' or '16th'."),
         )
+    if mode not in ("full", "lead"):
+        raise HTTPException(
+            status_code=422,
+            detail=_error("invalid_mode", "mode must be 'full' or 'lead'."),
+        )
 
     upload_bytes = b""
     upload_filename = ""
     if has_file:
         upload_filename = file.filename or ""
-        max_bytes = get_max_upload_bytes()
+        midi_upload = is_midi_filename(upload_filename)
+        # Choose the streaming read limit BEFORE buffering any bytes: MIDI
+        # uploads get the much smaller dedicated cap instead of buffering up
+        # to the full audio limit first.
+        max_bytes = (
+            get_max_midi_upload_bytes() if midi_upload else get_max_upload_bytes()
+        )
+        limit_code = "midi_too_large" if midi_upload else "upload_too_large"
+        limit_message = (
+            f"MIDI upload exceeds the {max_bytes // (1024 * 1024)} MB limit."
+            if midi_upload
+            else f"Upload exceeds the {max_bytes // (1024 * 1024)} MB limit."
+        )
         chunks: list[bytes] = []
         total = 0
         while True:
@@ -173,10 +246,7 @@ async def transcribe(
             if total > max_bytes:
                 raise HTTPException(
                     status_code=413,
-                    detail=_error(
-                        "upload_too_large",
-                        f"Upload exceeds the {max_bytes // (1024 * 1024)} MB limit.",
-                    ),
+                    detail=_error(limit_code, limit_message),
                 )
             chunks.append(chunk)
         upload_bytes = b"".join(chunks)
@@ -191,6 +261,7 @@ async def transcribe(
         time_signature=time_signature,
         instrument=instrument,
         quantize=quantize,
+        mode=mode,
     )
 
     return TranscribeResponse(
@@ -213,6 +284,14 @@ async def _handle_unsupported_audio_format(
     return JSONResponse(
         status_code=422,
         content={"detail": _error("unsupported_audio_format", str(exc))},
+    )
+
+
+@app.exception_handler(InvalidMidiError)
+async def _handle_invalid_midi(request: Request, exc: InvalidMidiError) -> JSONResponse:
+    return JSONResponse(
+        status_code=422,
+        content={"detail": _error("invalid_midi_file", str(exc))},
     )
 
 

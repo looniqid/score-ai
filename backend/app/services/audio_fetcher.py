@@ -21,6 +21,7 @@ from typing import Optional
 from urllib.parse import urlparse
 
 ALLOWED_AUDIO_EXTENSIONS = frozenset({".wav", ".mp3", ".m4a", ".flac", ".ogg", ".aac"})
+ALLOWED_MIDI_EXTENSIONS = frozenset({".mid", ".midi"})
 TARGET_SAMPLE_RATE = 22050
 FFMPEG_TIMEOUT_S = 600
 _YT_DLP_SOCKET_TIMEOUT_S = 30
@@ -43,18 +44,32 @@ class AudioTooLongError(AudioFetchError):
     """The audio exceeds the configured maximum duration."""
 
 
+class InvalidMidiError(AudioFetchError):
+    """The uploaded .mid/.midi file is corrupted or cannot be parsed."""
+
+
 def save_upload(data: bytes, filename: str, workspace: Path) -> Path:
-    """Validate the extension of an uploaded file and persist it in the workspace."""
+    """Validate the extension of an uploaded file and persist it in the workspace.
+
+    Accepts the audio formats in ``ALLOWED_AUDIO_EXTENSIONS`` plus direct
+    ``.mid`` / ``.midi`` files (which skip ffmpeg + basic-pitch entirely and
+    are converted straight to alphaTex).
+    """
     extension = Path(filename or "").suffix.lower()
-    if extension not in ALLOWED_AUDIO_EXTENSIONS:
-        allowed = ", ".join(sorted(ALLOWED_AUDIO_EXTENSIONS))
+    if extension not in ALLOWED_AUDIO_EXTENSIONS | ALLOWED_MIDI_EXTENSIONS:
+        allowed = ", ".join(sorted(ALLOWED_AUDIO_EXTENSIONS | ALLOWED_MIDI_EXTENSIONS))
         shown = extension or "(no extension)"
         raise UnsupportedAudioFormatError(
-            f"Unsupported audio format {shown!r}. Allowed formats: {allowed}."
+            f"Unsupported file format {shown!r}. Allowed formats: {allowed}."
         )
     destination = workspace / f"input{extension}"
     destination.write_bytes(data)
     return destination
+
+
+def is_midi_filename(filename: str) -> bool:
+    """Return True when ``filename`` has a .mid/.midi extension."""
+    return Path(filename or "").suffix.lower() in ALLOWED_MIDI_EXTENSIONS
 
 
 def _validate_url(url: str) -> None:

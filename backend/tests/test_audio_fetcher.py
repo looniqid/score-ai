@@ -12,12 +12,14 @@ import pytest
 from conftest import write_wav
 
 from app.services.audio_fetcher import (
+    ALLOWED_MIDI_EXTENSIONS,
     AudioFetchError,
     AudioTooLongError,
     FFmpegUnavailableError,
     UnsupportedAudioFormatError,
     download_audio,
     enforce_duration_limit,
+    is_midi_filename,
     normalize_to_wav,
     save_upload,
 )
@@ -27,7 +29,7 @@ from app.services.audio_fetcher import (
 
 
 def test_save_upload_rejects_unsupported_extension(tmp_path: Path) -> None:
-    with pytest.raises(UnsupportedAudioFormatError, match="Unsupported audio format"):
+    with pytest.raises(UnsupportedAudioFormatError, match="Unsupported file format"):
         save_upload(b"data", "song.txt", tmp_path)
 
 
@@ -40,6 +42,26 @@ def test_save_upload_writes_file_with_normalized_extension(tmp_path: Path) -> No
     path = save_upload(b"abc", "song.MP3", tmp_path)
     assert path.name == "input.mp3"
     assert path.read_bytes() == b"abc"
+
+
+def test_save_upload_accepts_midi_extensions(tmp_path: Path) -> None:
+    # Direct .mid/.midi uploads are persisted like audio uploads (the fast
+    # path that skips ffmpeg + basic-pitch starts from these files).
+    path = save_upload(b"MThd", "song.mid", tmp_path)
+    assert path.name == "input.mid"
+    assert path.read_bytes() == b"MThd"
+    path = save_upload(b"MThd", "song.MIDI", tmp_path)
+    assert path.name == "input.midi"
+
+
+def test_is_midi_filename() -> None:
+    assert is_midi_filename("song.mid")
+    assert is_midi_filename("song.MIDI")
+    assert is_midi_filename("song.midi")
+    assert not is_midi_filename("song.wav")
+    assert not is_midi_filename("song")
+    assert not is_midi_filename("")
+    assert ALLOWED_MIDI_EXTENSIONS == frozenset({".mid", ".midi"})
 
 
 # --- normalize_to_wav (ffmpeg) -------------------------------------------

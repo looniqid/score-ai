@@ -10,6 +10,101 @@ export interface MockScoreResponse {
   alphatex: string;
 }
 
+// --- Step 3.2: POST /api/transcribe client ----------------------------------
+
+export type TranscribeInstrument = 'guitar' | 'piano';
+export type TranscribeQuantize = '8th' | '16th';
+export type TranscribeMode = 'full' | 'lead';
+
+export interface TranscribeParams {
+  /** Selected audio/MIDI file (mutually exclusive with ``url``). */
+  file?: File | null;
+  /** Audio/website URL (mutually exclusive with ``file``). */
+  url?: string;
+  /** Manual tempo, or blank/null to let the backend auto-estimate. */
+  bpm?: number | null;
+  time_signature: string;
+  instrument: TranscribeInstrument;
+  quantize: TranscribeQuantize;
+  /** Conversion mode: full arrangement (default) or single-note lead melody. */
+  mode?: TranscribeMode;
+}
+
+export interface TranscribeResponse {
+  job_id: string;
+  bpm: number;
+  time_signature: string;
+  instrument: string;
+  alphatex: string;
+  warnings: string[];
+}
+
+interface ApiErrorPayload {
+  detail?: unknown;
+}
+
+/**
+ * Turn a FastAPI error body into a readable user-facing message.
+ *
+ * Handles the three shapes the backend can produce:
+ * - structured app errors: ``{ detail: { code, message } }``
+ * - plain string detail: ``{ detail: "..." }``
+ * - FastAPI request-validation 422s: ``{ detail: [{ msg, loc, ... }, ...] }``
+ */
+export function extractApiErrorMessage(
+  payload: unknown,
+  fallback: string,
+): string {
+  const detail = (payload as ApiErrorPayload | null)?.detail;
+  if (typeof detail === 'string' && detail.trim()) {
+    return detail.trim();
+  }
+  if (detail && typeof detail === 'object') {
+    const message = (detail as { message?: unknown }).message;
+    if (typeof message === 'string' && message.trim()) {
+      return message.trim();
+    }
+    // FastAPI request-validation 422s: detail is an array of
+    // { msg, loc: ["body", "field", ...], ... } — surface the field name.
+    if (Array.isArray(detail)) {
+      const parts = detail
+        .map((item) => {
+          if (!item || typeof item !== 'object') return null;
+          const record = item as { msg?: unknown; loc?: unknown };
+          const msg =
+            typeof record.msg === 'string' && record.msg.trim() !== ''
+              ? record.msg.trim()
+              : null;
+          if (!msg) return null;
+          const loc = Array.isArray(record.loc)
+            ? record.loc
+                .filter(
+                  (segment) =>
+                    typeof segment === 'string' &&
+                    segment !== 'body' &&
+                    segment !== '',
+                )
+                .join('.')
+            : '';
+          return loc ? `${loc}: ${msg}` : msg;
+        })
+        .filter((part): part is string => part !== null);
+      if (parts.length > 0) {
+        return parts.join('; ');
+      }
+    }
+  }
+  return fallback;
+}
+
+async function readJsonBody(response: Response): Promise<unknown> {
+  try {
+    return (await response.json()) as unknown;
+  } catch {
+    return null;
+  }
+}
+
 export async function fetchHealth(): Promise<HealthResponse> {
   const response = await fetch('/api/health');
   if (!response.ok) {
@@ -21,7 +116,60 @@ export async function fetchHealth(): Promise<HealthResponse> {
 export async function fetchMockScore(): Promise<MockScoreResponse> {
   const response = await fetch('/api/mock-score');
   if (!response.ok) {
-    throw new Error(`Failed to fetch mock score (HTTP ${response.status})`);
+    const payload = await readJsonBody(response);
+    throw new Error(
+      extractApiErrorMessage(
+        payload,
+        `Failed to fetch mock score (HTTP ${response.status})`,
+      ),
+    );
   }
   return response.json() as Promise<MockScoreResponse>;
+}
+
+export async function transcribeAudio(
+  params: TranscribeParams,
+): Promise<TranscribeResponse> {
+  // Never set Content-Type manually: the browser must generate the
+  // multipart/form-data boundary itself.
+  const formData = new FormData();
+  if (params.file) {
+    formData.append('file', params.file, params.file.name);
+  } else if (params.url && params.url.trim()) {
+    formData.append('url', params.url.trim());
+  }
+  formData.append('instrument', params.instrument);
+  formData.append('time_signature', params.time_signature);
+  formData.append('quantize', params.quantize);
+  if (params.mode) {
+    formData.append('mode', params.mode);
+  }
+  if (params.bpm != null) {
+    formData.append('bpm', String(params.bpm));
+  }
+
+  let response: Response;
+  try {
+    response = await fetch('/api/transcribe', {
+      method: 'POST',
+      body: formData,
+    });
+  } catch {
+    throw new Error(
+      'Could not reach the backend. Make sure uvicorn is running on port 8000.',
+    );
+  }
+
+  const payload = await readJsonBody(response);
+  if (!response.ok) {
+    // Proxy 502/504 responses (uvicorn down or timed out) usually carry an
+    // empty or non-JSON body — readJsonBody returns null and we fall through
+    // to a message that actually tells the user what to check.
+    const fallback =
+      response.status === 502 || response.status === 504
+        ? `Backend unreachable or timed out (HTTP ${response.status}). Make sure uvicorn is running on port 8000.`
+        : `Transcription failed (HTTP ${response.status})`;
+    throw new Error(extractApiErrorMessage(payload, fallback));
+  }
+  return payload as TranscribeResponse;
 }

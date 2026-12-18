@@ -8,9 +8,14 @@ alphaTab-renderable output.
 
 import pretty_midi
 import pytest
+import re
 
 from app.services.alphatex_validator import validate_alphatex
-from app.services.midi_to_alphatex import convert_midi_to_alphatex
+from app.services.midi_to_alphatex import (
+    _extract_lead_melody,
+    _tuttut_fingerings,
+    convert_midi_to_alphatex,
+)
 
 
 def _make_midi(spec: list[tuple[float, float, int]], bpm: int = 90, program: int = 25):
@@ -59,10 +64,11 @@ def test_gaps_become_rests() -> None:
     assert "r.2" in result.alphatex  # two-beat gap -> half rest
 
 
-def test_dotted_note_length_is_split_with_tie() -> None:
+def test_dotted_note_length_uses_dotted_duration_without_tie_split() -> None:
     midi = _make_midi([(0, 1.5, 60)])
     result = _convert_and_validate(midi)
-    assert "-." in result.alphatex
+    assert "{d}" in result.alphatex
+    assert "-." not in result.alphatex  # dotted lengths no longer split into tie chains
 
 
 def test_note_crossing_barline_is_split_with_tie() -> None:
@@ -136,3 +142,727 @@ def test_invalid_arguments_raise_value_errors() -> None:
         convert_midi_to_alphatex(midi, quantize="32nd")
     with pytest.raises(ValueError):
         convert_midi_to_alphatex(midi, time_signature="4/3")
+
+
+# --- Step 3.3: conversion quality (dedupe, ties, dots, BPM) ------------------
+
+
+def _chord_groups(alphatex: str) -> list[list[str]]:
+    """Inner note tokens of every chord in the alphaTex body."""
+    return [m.group(1).split() for m in re.finditer(r"\(([^)]*)\)", alphatex)]
+
+
+def test_duplicate_pitches_after_octave_clamp_are_deduped() -> None:
+    # 98 and 110 both clamp to 86 (MIDI 86 is the max guitar pitch).
+    spec = [(0, 1, pitch) for pitch in (98, 110, 60, 62, 64, 65, 67, 69)]
+    midi = _make_midi(spec)
+    result = _convert_and_validate(midi, use_tuttut=False)
+    for group in _chord_groups(result.alphatex):
+        assert len(group) <= 6
+        strings = [token.split(".")[1] for token in group]
+        assert len(strings) == len(set(strings)), f"duplicate string in {group}"
+    assert any("duplicate pitches" in w for w in result.warnings)
+
+
+def test_same_pitch_fragments_are_merged_and_tied() -> None:
+    # basic-pitch style re-onset: two 60 fragments with a 40 ms gap.
+    pm = pretty_midi.PrettyMIDI(initial_tempo=120, resolution=480)
+    inst = pretty_midi.Instrument(program=25)
+    inst.notes.append(pretty_midi.Note(velocity=100, pitch=60, start=0.0, end=0.48))
+    inst.notes.append(pretty_midi.Note(velocity=100, pitch=60, start=0.52, end=0.98))
+    inst.notes.append(pretty_midi.Note(velocity=90, pitch=64, start=0.5, end=1.0))
+    pm.instruments.append(inst)
+    result = _convert_and_validate(pm, use_tuttut=False)
+    assert any("Merged" in w for w in result.warnings)
+    # Pitch 60 (fret 1, string 2) is struck exactly once, then tied.
+    assert result.alphatex.count("1.2.") == 1
+    assert "-.2)" in result.alphatex  # tie inside the second-beat chord
+
+
+def test_sustained_bass_is_tied_not_restruck() -> None:
+    pm = pretty_midi.PrettyMIDI(initial_tempo=120, resolution=480)
+    inst = pretty_midi.Instrument(program=25)
+    inst.notes.append(pretty_midi.Note(velocity=100, pitch=40, start=0.0, end=2.0))
+    for i, pitch in enumerate((60, 62, 64)):
+        inst.notes.append(
+            pretty_midi.Note(
+                velocity=90, pitch=pitch, start=0.5 * (i + 1), end=0.5 * (i + 2)
+            )
+        )
+    pm.instruments.append(inst)
+    result = _convert_and_validate(pm, use_tuttut=False)
+    # E2 (open string 6) is struck exactly once, then tied under the melody.
+    assert result.alphatex.count("0.6.") == 1
+    assert result.alphatex.count("-.6") == 3
+    assert " -.6)" in result.alphatex  # mixed struck + tied chord
+
+
+def test_chord_voices_are_capped_with_priority() -> None:
+    pm = pretty_midi.PrettyMIDI(initial_tempo=90, resolution=480)
+    inst = pretty_midi.Instrument(program=25)
+    spb = 60.0 / 90
+    velocities = {40: 100, 45: 90, 50: 80, 55: 70, 59: 60, 62: 50, 64: 40, 67: 100}
+    for pitch, vel in velocities.items():
+        inst.notes.append(pretty_midi.Note(velocity=vel, pitch=pitch, start=0.0, end=spb))
+    pm.instruments.append(inst)
+    result = _convert_and_validate(pm, use_tuttut=False, max_chord_fret_span=22)
+    for group in _chord_groups(result.alphatex):
+        assert len(group) <= 6
+    assert any("chord voices" in w for w in result.warnings)
+
+
+def test_wide_fret_span_chord_prunes_inner_voices() -> None:
+    # Frets 0 (open E2), 3, 2, and 10: the middle voices get pruned until
+    # the fretted-note span fits one hand span.
+    pm = pretty_midi.PrettyMIDI(initial_tempo=90, resolution=480)
+    inst = pretty_midi.Instrument(program=25)
+    spb = 60.0 / 90
+    for pitch, vel in ((40, 100), (48, 30), (52, 30), (74, 100)):
+        inst.notes.append(pretty_midi.Note(velocity=vel, pitch=pitch, start=0.0, end=spb))
+    pm.instruments.append(inst)
+    result = _convert_and_validate(pm, use_tuttut=False)
+    groups = _chord_groups(result.alphatex)
+    assert len(groups[0]) == 2  # only bass + melody survive the span pruning
+    assert any("inner chord voices" in w for w in result.warnings)
+
+
+def test_open_string_with_high_fret_is_not_pruned() -> None:
+    # Open E2 (fret 0, excluded from the span) + D5 (fret 10): span is 0.
+    pm = pretty_midi.PrettyMIDI(initial_tempo=90, resolution=480)
+    inst = pretty_midi.Instrument(program=25)
+    spb = 60.0 / 90
+    for pitch in (40, 74):
+        inst.notes.append(pretty_midi.Note(velocity=100, pitch=pitch, start=0.0, end=spb))
+    pm.instruments.append(inst)
+    result = _convert_and_validate(pm, use_tuttut=False)
+    groups = _chord_groups(result.alphatex)
+    assert len(groups[0]) == 2
+    assert not any("inner chord voices" in w for w in result.warnings)
+
+
+def test_low_velocity_notes_are_filtered() -> None:
+    pm = pretty_midi.PrettyMIDI(initial_tempo=90, resolution=480)
+    inst = pretty_midi.Instrument(program=25)
+    spb = 60.0 / 90
+    inst.notes.append(pretty_midi.Note(velocity=100, pitch=60, start=0.0, end=spb))
+    inst.notes.append(pretty_midi.Note(velocity=5, pitch=88, start=0.0, end=spb))
+    pm.instruments.append(inst)
+    result = _convert_and_validate(pm, use_tuttut=False, min_note_velocity=20)
+    assert any("velocity" in w for w in result.warnings)
+    # Pitch 88 clamps to 76 -> fret 12 on string 1; it must be gone.
+    assert "12.1" not in result.alphatex
+
+
+def test_beat_track_bpm_estimation_from_onsets() -> None:
+    # 16 quarter-note onsets at 120 BPM: enough signal for beat tracking.
+    midi = _make_midi([(i, 1, 60 + i % 5) for i in range(16)], bpm=120)
+    result = _convert_and_validate(midi)
+    assert 55 <= result.bpm <= 160  # folding keeps the estimate in range
+    assert any("onsets" in w for w in result.warnings)
+
+
+def test_beat_track_bpm_does_not_double_slow_songs() -> None:
+    # Onsets every second (~60 BPM): with the preferred minimum at 55 the
+    # estimate must NOT be doubled up into 120-126 BPM anymore.
+    midi = _make_midi([(i * 2, 2, 60 + i % 5) for i in range(16)], bpm=60)
+    result = _convert_and_validate(midi)
+    # ~60 BPM (allowing rounding/estimation noise), certainly not ~120+.
+    assert 55 <= result.bpm <= 75
+
+
+def test_fold_bpm_unit_semantics() -> None:
+    from app.services.midi_to_alphatex import _fold_bpm
+
+    # Default preferred range (Step 3.4): slow songs stay unfolded...
+    assert _fold_bpm(63, 55, 160) == (63, False)
+    assert _fold_bpm(60, 55, 160) == (60, False)
+    # ...and only truly extreme estimates are folded.
+    assert _fold_bpm(63, 80, 160) == (126, True)
+    assert _fold_bpm(200, 55, 160) == (100, True)
+    assert _fold_bpm(120, 55, 160) == (120, False)
+    assert _fold_bpm(40, 55, 160) == (80, True)
+    assert _fold_bpm(400, 55, 160) == (100, True)  # two halvings
+
+
+def test_manual_bpm_is_never_folded() -> None:
+    midi = _make_midi([(i, 1, 60 + i % 5) for i in range(16)], bpm=120)
+    result = _convert_and_validate(midi, bpm=63)
+    assert "\\tempo 63" in result.alphatex
+    assert not any("folded" in w for w in result.warnings)
+
+
+# --- Step 3.4: harmonic overtone suppression --------------------------------
+
+
+def _midi_with_notes(
+    spec: list[tuple[float, float, int, int]], bpm: int = 90
+) -> pretty_midi.PrettyMIDI:
+    """Build a PrettyMIDI from (start_beat, length_beats, pitch, velocity)."""
+    pm = pretty_midi.PrettyMIDI(initial_tempo=bpm, resolution=480)
+    inst = pretty_midi.Instrument(program=25)
+    spb = 60.0 / bpm
+    for start, length, pitch, velocity in spec:
+        inst.notes.append(
+            pretty_midi.Note(
+                velocity=velocity,
+                pitch=pitch,
+                start=start * spb,
+                end=(start + length) * spb,
+            )
+        )
+    pm.instruments.append(inst)
+    return pm
+
+
+def test_weak_octave_overtone_is_dropped_with_warning() -> None:
+    # C4 (vel 100) + a faint C5 (vel 60) starting 10 ms later: the C5 is a
+    # basic-pitch harmonic artifact and must be suppressed.
+    midi = _midi_with_notes([(0, 1, 60, 100), (0.0001, 1, 72, 60)])
+    result = _convert_and_validate(
+        midi, use_tuttut=False, overtone_filter_enabled=True
+    )
+    assert any("harmonic overtones" in w for w in result.warnings)
+    # No chord: only the fundamental survives.
+    assert "(" not in result.alphatex
+
+
+def test_weak_19th_overtone_is_dropped() -> None:
+    # C4 (vel 100) + a faint G5 (+19 semitones, vel 70) 20 ms later.
+    midi = _midi_with_notes([(0, 1, 60, 100), (0.0003, 1, 79, 70)])
+    result = _convert_and_validate(
+        midi, use_tuttut=False, overtone_filter_enabled=True
+    )
+    assert any("harmonic overtones" in w for w in result.warnings)
+    assert "(" not in result.alphatex
+
+
+def test_strong_octave_is_kept() -> None:
+    # A deliberately played, loud octave (vel 100 on both notes) must never
+    # be removed by the overtone filter.
+    midi = _midi_with_notes([(0, 1, 60, 100), (0.0001, 1, 72, 100)])
+    result = _convert_and_validate(
+        midi, use_tuttut=False, overtone_filter_enabled=True
+    )
+    assert not any("harmonic overtones" in w for w in result.warnings)
+    assert "(" in result.alphatex  # both notes render as a chord
+
+
+def test_overtone_outside_onset_window_is_kept() -> None:
+    # A note an octave up starting after the fundamental has fully ended
+    # (300 ms later: outside both the 50 ms onset window and the sustain
+    # span) is a melody move, not an overtone.
+    midi = _midi_with_notes([(0, 0.3, 60, 100), (0.5, 1, 72, 60)], bpm=60)
+    result = _convert_and_validate(
+        midi,
+        use_tuttut=False,
+        overtone_filter_enabled=True,
+        overtone_onset_window_s=0.05,
+    )
+    assert not any("harmonic overtones" in w for w in result.warnings)
+
+
+def test_overtone_filter_can_be_disabled() -> None:
+    midi = _midi_with_notes([(0, 1, 60, 100), (0.0001, 1, 72, 60)])
+    result = _convert_and_validate(
+        midi, use_tuttut=False, overtone_filter_enabled=False
+    )
+    assert not any("harmonic overtones" in w for w in result.warnings)
+    assert "(" in result.alphatex
+
+
+def test_overtone_starting_before_fundamental_is_dropped() -> None:
+    # basic-pitch can trigger the +12 ghost slightly BEFORE the fundamental:
+    # the onset window is symmetric (abs), so a faint C5 starting 20 ms early
+    # is still recognized as an overtone of the C4.
+    spb = 60.0 / 90
+    pm = pretty_midi.PrettyMIDI(initial_tempo=90, resolution=480)
+    inst = pretty_midi.Instrument(program=25)
+    inst.notes.append(
+        pretty_midi.Note(velocity=100, pitch=60, start=0.15 * spb, end=1.0)
+    )
+    inst.notes.append(
+        pretty_midi.Note(velocity=60, pitch=72, start=0.15 * spb - 0.02, end=1.0)
+    )
+    pm.instruments.append(inst)
+    result = _convert_and_validate(
+        pm, use_tuttut=False, overtone_filter_enabled=True
+    )
+    assert any("harmonic overtones" in w for w in result.warnings)
+    assert "(" not in result.alphatex  # only the fundamental survives
+
+
+def test_strong_octave_starting_before_fundamental_is_kept() -> None:
+    # Symmetric window, but a loud octave is a real doubled note: kept.
+    spb = 60.0 / 90
+    pm = pretty_midi.PrettyMIDI(initial_tempo=90, resolution=480)
+    inst = pretty_midi.Instrument(program=25)
+    inst.notes.append(
+        pretty_midi.Note(velocity=100, pitch=60, start=0.15 * spb, end=1.0)
+    )
+    inst.notes.append(
+        pretty_midi.Note(velocity=100, pitch=72, start=0.15 * spb - 0.02, end=1.0)
+    )
+    pm.instruments.append(inst)
+    result = _convert_and_validate(
+        pm, use_tuttut=False, overtone_filter_enabled=True
+    )
+    assert not any("harmonic overtones" in w for w in result.warnings)
+    assert "(" in result.alphatex
+
+
+# --- Step 3.4: delayed sustain overtones --------------------------------------
+
+
+def test_delayed_sustain_overtone_is_suppressed() -> None:
+    # C4 (vel 100) sustains for a full beat; a faint C5 (+12, vel 60) starts
+    # 200 ms into the sustain -- far past the 50 ms onset window. The
+    # delayed-sustain rule must still recognize and drop it.
+    spb = 60.0 / 90
+    pm = pretty_midi.PrettyMIDI(initial_tempo=90, resolution=480)
+    inst = pretty_midi.Instrument(program=25)
+    inst.notes.append(
+        pretty_midi.Note(velocity=100, pitch=60, start=0.0, end=1.0 * spb)
+    )
+    inst.notes.append(
+        pretty_midi.Note(velocity=60, pitch=72, start=0.2, end=1.0 * spb)
+    )
+    pm.instruments.append(inst)
+    result = _convert_and_validate(pm, use_tuttut=False, overtone_filter_enabled=True)
+    assert any("delayed sustain" in w for w in result.warnings)
+    assert any("harmonic overtones" in w for w in result.warnings)
+    assert "(" not in result.alphatex  # only the fundamental survives
+
+
+def test_loud_delayed_octave_over_sustain_is_kept() -> None:
+    # Same timing, but the delayed octave is louder than the sustaining
+    # fundamental: a real played octave, never suppressed.
+    spb = 60.0 / 90
+    pm = pretty_midi.PrettyMIDI(initial_tempo=90, resolution=480)
+    inst = pretty_midi.Instrument(program=25)
+    inst.notes.append(
+        pretty_midi.Note(velocity=100, pitch=60, start=0.0, end=1.0 * spb)
+    )
+    inst.notes.append(
+        pretty_midi.Note(velocity=101, pitch=72, start=0.2, end=1.0 * spb)
+    )
+    pm.instruments.append(inst)
+    result = _convert_and_validate(pm, use_tuttut=False, overtone_filter_enabled=True)
+    assert not any("harmonic overtones" in w for w in result.warnings)
+    assert "(" in result.alphatex  # the doubled octave survives as a chord
+
+
+def test_consecutive_octave_starting_at_fundamental_end_is_kept() -> None:
+    # Strict sustain boundary: the C5 starts exactly when the C4 ends, so it
+    # is a legitimate consecutive octave note, not a delayed sustain overtone.
+    spb = 60.0 / 90
+    pm = pretty_midi.PrettyMIDI(initial_tempo=90, resolution=480)
+    inst = pretty_midi.Instrument(program=25)
+    inst.notes.append(
+        pretty_midi.Note(velocity=60, pitch=60, start=0.0, end=1.0 * spb)
+    )
+    inst.notes.append(
+        pretty_midi.Note(velocity=60, pitch=72, start=1.0 * spb, end=2.0 * spb)
+    )
+    pm.instruments.append(inst)
+    result = _convert_and_validate(pm, use_tuttut=False, overtone_filter_enabled=True)
+    assert not any("harmonic overtones" in w for w in result.warnings)
+
+
+# --- Step 3.4: lead melody mode ---------------------------------------------
+
+
+def test_lead_mode_extracts_single_note_line_from_chords() -> None:
+    # Four beats, each a 3-note chord with a different top note (the C major
+    # run C4-E4-G4-F4 on top of C3/G3); lead mode keeps only the top notes.
+    # Top notes must differ per beat: contiguous same-pitch notes would be
+    # merged into one held note by the pre-lead same-pitch merge step.
+    top_notes = (60, 62, 64, 65)
+    spec: list[tuple[float, float, int, int]] = []
+    for beat, top in enumerate(top_notes):
+        for pitch, vel in ((48, 90), (55, 100), (top, 80)):
+            spec.append((beat, 1, pitch, vel))
+    midi = _midi_with_notes(spec)
+    result = _convert_and_validate(midi, use_tuttut=False, mode="lead")
+    assert any("Lead melody mode" in w for w in result.warnings)
+    # Single-note line: no chord parentheses anywhere in the note body.
+    body = result.alphatex.split(".\n", 1)[1]
+    assert "(" not in body
+    # Exactly four struck melody notes (one per beat) and no tie walls.
+    tokens = re.findall(r"\d+\.\d+\.\d+", body)
+    assert len(tokens) == 4
+    assert "-." not in body
+
+
+def test_lead_mode_clips_sustained_notes_at_next_onset() -> None:
+    # A long held note crossing a later melody onset is clipped (like piano
+    # mode) instead of producing guitar tie walls.
+    midi = _midi_with_notes([(0, 3, 60, 100), (1, 1, 62, 90), (2, 1, 64, 90)])
+    result = _convert_and_validate(midi, use_tuttut=False, mode="lead")
+    assert "-." not in result.alphatex
+
+
+def test_invalid_mode_raises_value_error() -> None:
+    midi = _make_midi([(0, 1, 60)])
+    with pytest.raises(ValueError):
+        convert_midi_to_alphatex(midi, mode="banjo")
+
+
+def test_full_mode_default_stacks_chords() -> None:
+    # Backwards compatibility: the default mode still stacks full chords.
+    midi = _midi_with_notes([(0, 1, 48, 90), (0, 1, 55, 100), (0, 1, 60, 80)])
+    result = _convert_and_validate(midi, use_tuttut=False)
+    assert "(" in result.alphatex
+    assert not any("Lead melody mode" in w for w in result.warnings)
+
+
+# --- Step 3.4: lingering-tie fret cap ----------------------------------------
+
+
+def test_free_fingering_never_exceeds_fret_cap() -> None:
+    # Strings 2-5 are held by open-string notes (B3/G3/D3/A2) while a new
+    # C4 arrives: the only un-capped free placement would be fret 20 on
+    # string 6. The converter must instead terminate a held tie and keep
+    # the new note at its base fingering (fret 1, string 2).
+    spb = 60.0 / 90
+    pm = pretty_midi.PrettyMIDI(initial_tempo=90, resolution=480)
+    inst = pretty_midi.Instrument(program=25)
+    for pitch in (59, 55, 50, 45):  # open strings 2-5, held for 4 beats
+        inst.notes.append(
+            pretty_midi.Note(velocity=90, pitch=pitch, start=0.0, end=4 * spb)
+        )
+    inst.notes.append(
+        pretty_midi.Note(velocity=100, pitch=60, start=spb, end=2 * spb)
+    )
+    pm.instruments.append(inst)
+    result = _convert_and_validate(pm, use_tuttut=False)
+    assert "20.6" not in result.alphatex  # no absurd high-fret re-fingering
+    assert any("above fret" in w for w in result.warnings)
+
+
+def test_free_fingering_fret_cap_unit_semantics() -> None:
+    from app.services.midi_to_alphatex import (
+        _FREE_FINGERING_MAX_FRET,
+        _MAX_FRET_JUMP,
+        _free_fingering,
+    )
+
+    # Pitch 60 with strings 2-5 occupied: only string 6 remains, at fret 20.
+    occupied = {2, 3, 4, 5}
+    assert _free_fingering(60, occupied) is None
+    assert _free_fingering(60, occupied, max_fret=22, max_fret_jump=22) == (6, 20)
+    # In-cap placements are still found on free strings.
+    assert _free_fingering(64, set()) == (1, 0)
+    assert _FREE_FINGERING_MAX_FRET == 12
+    assert _MAX_FRET_JUMP == 5
+
+
+def test_free_fingering_rejects_large_fret_jumps() -> None:
+    from app.services.midi_to_alphatex import _free_fingering
+
+    # Pitch 64 (E4) naturally sits at fret 0 on string 1; string 1 is held
+    # by a decaying tie. The only free placements are fret 5 (string 2) and
+    # fret 9 (string 3): fret 5 is exactly base_fret + 5 and is accepted...
+    assert _free_fingering(64, {1}, base_fret=0) == (2, 5)
+    # ...but with a tighter jump limit (4) every placement is rejected.
+    assert _free_fingering(64, {1}, base_fret=0, max_fret_jump=4) is None
+    # Without a known base fret the jump guard does not apply (fret cap only).
+    assert _free_fingering(64, {1}) == (2, 5)
+
+
+def test_free_fingering_jump_guard_terminates_tie_instead() -> None:
+    # A decaying E4 (string 1, fret 0) is held while a new C5 (natural
+    # fret 8 on string 1) is struck: the only free placements would be
+    # fret 13+ (above the fret-12 cap and a 5+ fret jump). The converter
+    # must terminate the held tie and re-strike C5 at its natural position
+    # (8.1) instead of re-fingering it into the weeds.
+    spb = 60.0 / 90
+    pm = pretty_midi.PrettyMIDI(initial_tempo=90, resolution=480)
+    inst = pretty_midi.Instrument(program=25)
+    inst.notes.append(
+        pretty_midi.Note(velocity=90, pitch=64, start=0.0, end=4 * spb)
+    )
+    inst.notes.append(
+        pretty_midi.Note(velocity=100, pitch=72, start=spb, end=2 * spb)
+    )
+    pm.instruments.append(inst)
+    result = _convert_and_validate(pm, use_tuttut=False)
+    assert "13.2" not in result.alphatex  # no high-fret re-fingering
+    assert "8.1." in result.alphatex  # C5 re-struck at its natural position
+    assert any("above fret" in w for w in result.warnings)
+
+
+
+
+# --- Step 3.4b: lead-mode single-note enforcement & clustering window ---------
+
+
+def test_lead_mode_enforces_single_note_per_grid_slot() -> None:
+    # Two onsets 30 ms apart: with a narrow 20 ms cluster window they survive
+    # the pre-quantization lead extraction as separate notes, but the 16th
+    # grid snaps both onto unit 0. The strict single-note pass must keep only
+    # the highest pitch -- no chords, no duplicate-pitch / inner-voice /
+    # fret-span warnings can ever appear in lead mode.
+    midi = _midi_with_notes([(0, 1, 60, 100), (0.1, 1, 67, 90), (1, 1, 64, 90)])
+    result = _convert_and_validate(
+        midi, use_tuttut=False, mode="lead", lead_cluster_window_s=0.02
+    )
+    assert any("quantized onto the same grid slot" in w for w in result.warnings)
+    body = result.alphatex.split(".\n", 1)[1]
+    assert "(" not in body  # never a chord
+    assert not any("duplicate pitches" in w for w in result.warnings)
+    assert not any("inner chord voices" in w for w in result.warnings)
+    assert not any("wider fret spans" in w for w in result.warnings)
+    # The 67 (G4) won the first slot; 64 (E4) starts the second beat.
+    assert "3.1" in body  # G4 = fret 3 on string 1
+
+
+def test_lead_cluster_window_collapses_rolled_arpeggios() -> None:
+    # A rolled fingerstyle arpeggio smears its onsets: bass at t=0 and a
+    # louder melody 70 ms later. A 100 ms window treats them as one cluster
+    # and keeps only the melody; a narrow 20 ms window keeps both. (The
+    # melody must be the stronger note: under the weighted scorer, a
+    # softer, shorter note exactly +12/+19/+24 above the bass would be
+    # treated as a leaked overtone and lose -- by design.)
+    notes = [
+        pretty_midi.Note(velocity=80, pitch=48, start=0.0, end=0.5),
+        pretty_midi.Note(velocity=90, pitch=72, start=0.07, end=0.5),
+    ]
+    wide = _extract_lead_melody(notes, [], 0.1)
+    assert [n.pitch for n in wide] == [72]
+    narrow = _extract_lead_melody(list(notes), [], 0.02)
+    assert [n.pitch for n in narrow] == [48, 72]
+
+
+def test_notes_70ms_apart_survive_default_50ms_cluster_window() -> None:
+    # Two real melody notes 70 ms apart (hammer-on / slide speed) must stay
+    # separate notes under the 50 ms default clustering window.
+    notes = [
+        pretty_midi.Note(velocity=100, pitch=64, start=0.00, end=0.30),
+        pretty_midi.Note(velocity=100, pitch=65, start=0.07, end=0.37),
+    ]
+    melody = _extract_lead_melody(notes, [], 0.05)
+    assert [n.pitch for n in melody] == [64, 65]
+
+
+# --- Step 3.4b: weighted lead-melody scoring ----------------------------------
+
+
+def test_lead_scoring_prefers_strong_stepwise_note_over_weak_overtone() -> None:
+    # A loud, sustained, stepwise melody note (E4, vel 100, 1.0 s, following
+    # a D4) must beat a quiet, brief +12 leaked overtone (E5, vel 40, 0.1 s)
+    # inside the same 50 ms onset cluster.
+    notes = [
+        pretty_midi.Note(velocity=90, pitch=62, start=0.0, end=0.5),
+        pretty_midi.Note(velocity=100, pitch=64, start=0.5, end=1.5),
+        pretty_midi.Note(velocity=40, pitch=76, start=0.51, end=0.61),
+    ]
+    melody = _extract_lead_melody(notes, [], 0.05)
+    assert [n.pitch for n in melody] == [62, 64]
+
+
+def test_lead_scoring_keeps_loud_short_high_note_over_long_soft_bass() -> None:
+    # The overtone penalty requires the lower candidate to be BOTH stronger
+    # AND longer: a loud, shorter real high melody note (vel 100, 0.25 s)
+    # still beats a softer, longer bass fundamental an octave below (vel 65,
+    # 1.0 s), because ringing bass accompaniment is naturally longer than
+    # legitimate high melody notes.
+    notes = [
+        pretty_midi.Note(velocity=90, pitch=62, start=0.0, end=0.5),
+        pretty_midi.Note(velocity=65, pitch=64, start=0.5, end=1.5),
+        pretty_midi.Note(velocity=100, pitch=76, start=0.5, end=0.75),
+    ]
+    melody = _extract_lead_melody(notes, [], 0.05)
+    assert [n.pitch for n in melody] == [62, 76]
+
+
+def test_lead_scoring_keeps_sustained_loud_high_melody_note() -> None:
+    # A genuinely strong high melody note (loud AND long) wins its cluster
+    # over a weak brief lower note even without a continuity bonus.
+    notes = [
+        pretty_midi.Note(velocity=90, pitch=62, start=0.0, end=0.5),
+        pretty_midi.Note(velocity=50, pitch=64, start=0.5, end=0.6),
+        pretty_midi.Note(velocity=100, pitch=76, start=0.5, end=1.5),
+    ]
+    melody = _extract_lead_melody(notes, [], 0.05)
+    assert [n.pitch for n in melody] == [62, 76]
+
+
+def test_lead_scoring_velocity_is_ratio_normalized_not_min_max() -> None:
+    # vel 100 vs 98 must not stretch into a full 1.0-vs-0.0 difference: with
+    # ratio normalization the near-equal velocities keep both scores close,
+    # so the sustained stepwise note beats the brief octave jump.
+    notes = [
+        pretty_midi.Note(velocity=90, pitch=62, start=0.0, end=0.5),
+        pretty_midi.Note(velocity=100, pitch=64, start=0.5, end=1.5),
+        pretty_midi.Note(velocity=98, pitch=76, start=0.5, end=0.6),
+    ]
+    melody = _extract_lead_melody(notes, [], 0.05)
+    assert [n.pitch for n in melody] == [62, 64]
+
+
+def test_lead_single_note_enforcement_uses_pre_clip_durations() -> None:
+    # Two onsets 30 ms apart with a narrow 20 ms cluster window survive the
+    # pre-quantization lead extraction, then snap onto the same 16th grid
+    # slot at 90 BPM. The weak, brief +12 spike must lose to the loud,
+    # sustained, stepwise melody note even though the overtone has the
+    # higher pitch -- the enforcement pass compares real pre-clip durations.
+    pm = pretty_midi.PrettyMIDI(initial_tempo=90, resolution=480)
+    inst = pretty_midi.Instrument(program=25)
+    inst.notes.append(pretty_midi.Note(velocity=100, pitch=64, start=0.0, end=0.5))
+    inst.notes.append(pretty_midi.Note(velocity=40, pitch=76, start=0.03, end=0.11))
+    pm.instruments.append(inst)
+    result = _convert_and_validate(
+        pm, use_tuttut=False, mode="lead", bpm=90, lead_cluster_window_s=0.02
+    )
+    assert any("quantized onto the same grid slot" in w for w in result.warnings)
+    body = result.alphatex.split(".\n", 1)[1]
+    assert "(" not in body  # never a chord
+    assert "0.1" in body  # E4 melody (fret 0 string 1) survives
+    assert "12.1" not in body  # the leaked E5 overtone (fret 12) loses
+
+
+# --- Step 3.4: +24 double-octave overtone suppression -------------------------
+
+
+def test_weak_plus24_overtone_is_suppressed() -> None:
+    midi = _midi_with_notes([(0, 1, 60, 100), (0.0003, 1, 84, 70)])
+    result = _convert_and_validate(
+        midi, use_tuttut=False, overtone_filter_enabled=True
+    )
+    assert any("harmonic overtones" in w for w in result.warnings)
+
+
+def test_strong_plus24_octave_is_kept() -> None:
+    midi = _midi_with_notes([(0, 1, 60, 100), (0.0001, 1, 84, 100)])
+    result = _convert_and_validate(
+        midi, use_tuttut=False, overtone_filter_enabled=True
+    )
+    assert not any("harmonic overtones" in w for w in result.warnings)
+
+
+# --- Step 3.4b: high out-of-range notes are dropped, not folded ----------------
+
+
+def test_high_out_of_range_notes_are_dropped_when_enabled() -> None:
+    # MIDI 98 is way above the guitar range (fret 22 = MIDI 86); on the audio
+    # path it is an overtone artifact and must be dropped, not folded down.
+    midi = _midi_with_notes([(0, 1, 60, 100), (1, 1, 98, 90)])
+    result = _convert_and_validate(
+        midi, use_tuttut=False, drop_high_out_of_range=True
+    )
+    assert any("above the guitar range" in w for w in result.warnings)
+    assert not any("Shifted" in w for w in result.warnings)
+
+
+def test_high_out_of_range_notes_are_octave_folded_by_default() -> None:
+    # Clean MIDI uploads (default) keep the historical octave folding.
+    midi = _midi_with_notes([(0, 1, 60, 100), (1, 1, 98, 90)])
+    result = _convert_and_validate(midi, use_tuttut=False)
+    assert any("Shifted" in w for w in result.warnings)
+    assert not any("above the guitar range" in w for w in result.warnings)
+
+
+def test_bass_notes_below_range_are_still_octave_folded_up() -> None:
+    midi = _midi_with_notes([(0, 1, 36, 100), (1, 1, 60, 90)])
+    result = _convert_and_validate(
+        midi, use_tuttut=False, drop_high_out_of_range=True
+    )
+    assert any("Shifted" in w for w in result.warnings)
+
+
+# --- Step 3.4c: audio-path upper fret ceiling (MAX_GUITAR_FRET_AUDIO) ----------
+
+
+def test_audio_fret_ceiling_drops_high_fret_ghost_notes() -> None:
+    # MIDI 79 = fret 15 on the high E string: above the 64+12=76 ceiling.
+    # MIDI 76 (fret 12, e.g. the 12th-fret position) stays playable.
+    midi = _midi_with_notes([(0, 1, 76, 100), (1, 1, 79, 100)])
+    result = _convert_and_validate(midi, use_tuttut=False, max_fret_audio=12)
+    assert any("high-fret" in w for w in result.warnings)
+    assert "12.1" in result.alphatex  # MIDI 76 = 12.1 kept
+    assert "15.1" not in result.alphatex  # MIDI 79 = 15.1 dropped
+
+
+def test_audio_fret_ceiling_unset_keeps_full_range() -> None:
+    # Without a ceiling, fret 15 is an ordinary in-range position (0-22)
+    # and nothing is dropped.
+    midi = _midi_with_notes([(0, 1, 76, 100), (1, 1, 79, 100)])
+    result = _convert_and_validate(midi, use_tuttut=False)
+    assert not any("high-fret" in w for w in result.warnings)
+    assert "15.1" in result.alphatex
+
+
+# --- tuttut: runs when available, reports the reason when not ------------------
+
+
+def test_tuttut_fingerings_succeed_end_to_end() -> None:
+    pytest.importorskip("tuttut")
+    # 22-fret tuning (MIDI 40-86) matches the converter's playable range, so
+    # tuttut must not octave-fold any pitch and the alignment must succeed.
+    midi = _make_midi([(0, 1, 60), (1, 1, 64), (2, 1, 67), (3, 1, 86)])
+    result = _convert_and_validate(midi, use_tuttut=True)
+    assert not any("tuttut fingering optimization unavailable" in w for w in result.warnings)
+
+
+def test_tuttut_partial_mismatch_falls_back_per_event(monkeypatch) -> None:
+    # tuttut re-voices 1 of 3 events (its fretboard tuning cannot cover a
+    # pitch): the aligned events must keep tuttut's fingerings and only the
+    # re-voiced event must fall back to the deterministic fret-distance one.
+    pytest.importorskip("tuttut")
+
+    class FakeTab:
+        """Stands in for tuttut.logic.tab.Tab with one re-voiced event."""
+
+        def __init__(self, name, tuning, midi):
+            self.tab = {
+                "measures": [
+                    {
+                        "events": [
+                            # Event 0 (C4): tuttut's voicing at fret 8,
+                            # string 1 (NOT its first-position 1.2).
+                            {"notes": [
+                                {"degree": "C", "octave": 4, "string": 0, "fret": 8}
+                            ]},
+                            # Event 1 (E4) re-voiced to C5: pitch mismatch.
+                            {"notes": [
+                                {"degree": "C", "octave": 5, "string": 0, "fret": 8}
+                            ]},
+                            # Event 2 (G4): tuttut's voicing at fret 8,
+                            # string 2 (NOT its first-position 3.1).
+                            {"notes": [
+                                {"degree": "G", "octave": 4, "string": 1, "fret": 8}
+                            ]},
+                        ]
+                    }
+                ]
+            }
+
+    monkeypatch.setattr("tuttut.logic.tab.Tab", FakeTab)
+    midi = _make_midi([(0, 1, 60), (1, 1, 64), (2, 1, 67)], bpm=90)
+    result = _convert_and_validate(midi, use_tuttut=True)
+    # Aligned events keep tuttut's fingerings...
+    assert "8.1.4" in result.alphatex  # C4 at tuttut's fret 8 string 1
+    assert "8.2.4" in result.alphatex  # G4 at tuttut's fret 8 string 2
+    assert "1.2.4" not in result.alphatex  # not the first-position C4
+    # ...and only the re-voiced event falls back (E4 = open string 1).
+    assert "0.1.4" in result.alphatex
+    # No global fallback for a single mismatch...
+    assert not any(
+        "tuttut fingering optimization unavailable" in w for w in result.warnings
+    )
+    # ...just the concise per-event fallback summary.
+    assert any(
+        "tuttut re-voiced 1 of 3 events" in w
+        and "deterministic fret-distance fallback" in w
+        for w in result.warnings
+    )
+
+
+def test_tuttut_failure_reason_is_reported(monkeypatch) -> None:
+    # Make the tuttut import fail and check the exact reason surfaces in the
+    # fallback warning instead of being silently swallowed.
+    monkeypatch.setitem(__import__("sys").modules, "tuttut.logic.tab", None)
+    fingerings, reason = _tuttut_fingerings([], 90, 4)
+    assert fingerings is None
+    assert reason is not None
+    assert "tuttut could not be imported" in reason
