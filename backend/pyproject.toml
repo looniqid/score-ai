@@ -1,3 +1,6 @@
 [tool.pytest.ini_options]
 pythonpath = ["."]
 testpaths = ["tests"]
+markers = [
+    "slow: integration tests that run real ffmpeg and/or basic-pitch ONNX CPU inference (deselect with -m 'not slow')",
+]

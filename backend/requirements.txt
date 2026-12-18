@@ -24,3 +24,6 @@ tuttut==0.0.7
 yt-dlp>=2024.1.1
 # basic-pitch==0.4.0 is intentionally NOT listed as a plain requirement here;
 # use the --no-deps command above to install it without pulling TensorFlow.
+
+# --- Step 3: FastAPI multipart/form-data support (UploadFile / Form) ---
+python-multipart>=0.0.20,<1.0.0
