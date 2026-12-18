@@ -1,1 +1,14 @@
 @import "tailwindcss";
+
+/* alphaTab playback cursors */
+.at-cursor-bar {
+  /* 当前播放小节的底色高亮 */
+  background: rgba(255, 242, 0, 0.25);
+}
+
+.at-cursor-beat {
+  /* 跟着节拍移动的竖线光标 */
+  background: rgba(64, 64, 255, 0.75);
+  width: 3px;
+}
+
