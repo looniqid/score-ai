@@ -245,3 +245,21 @@ def get_max_midi_upload_bytes() -> int:
     except ValueError:
         mb = 10.0
     return int(max(1.0, mb) * 1024 * 1024)
+
+
+# --- Step 3.6: audio beat-synchronous quantization ----------------------------
+
+
+def get_use_audio_beat_tracking() -> bool:
+    """Whether the audio path extracts real beat times from the WAV (env USE_AUDIO_BEAT_TRACKING, default true).
+
+    When enabled, ``transcribe_wav`` runs librosa ``onset_strength`` +
+    ``beat_track`` on the audio and the converter quantizes on that dynamic
+    beat-synchronous grid (reconciled with the manual/estimated BPM at
+    ~0.5x/1x/2x, or folded when no manual BPM exists). When disabled, or
+    when extraction finds no usable grid, quantization uses the fixed
+    tempo grid exactly as before. Direct ``.mid``/``.midi`` uploads are
+    never affected.
+    """
+    raw = os.getenv("USE_AUDIO_BEAT_TRACKING", "true").strip().lower()
+    return raw not in ("0", "false", "no", "off")

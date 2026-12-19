@@ -19,7 +19,14 @@ Single-instrument, CPU-friendly, TensorFlow-free pipeline:
    BPM is omitted it is estimated from note onsets via
    ``librosa.beat.beat_track`` with half-time/double-time folding into a
    preferred BPM range and beat-1 phase alignment; a manual ``bpm`` is never
-   folded. Short/degenerate inputs fall back to the MIDI tempo map.
+   folded. Short/degenerate inputs fall back to the MIDI tempo map. When the
+   audio path supplies ``beat_times`` (librosa beat tracking on the WAV),
+   quantization instead snaps onto that DYNAMIC beat-synchronous grid,
+   reconciled with the manual/estimated tempo (subdivided / kept / thinned
+   at ~0.5x/1x/2x, or folded into the preferred range when no manual BPM
+   exists); the ``\\tempo`` header keeps the exact manual BPM whenever it
+   reconciles. Notes before the first audio beat shift the whole grid
+   forward by whole beats instead of being clamped onto beat 1.
 5. Guitar mode: clamp pitches into the playable range, deduplicate pitches
    that collapse onto each other after octave clamping, cap chords at
    ``max_chord_voices`` voices (bass + melody + strongest first), and prune
@@ -33,11 +40,25 @@ Single-instrument, CPU-friendly, TensorFlow-free pipeline:
    notes crossing later onsets continue as ties (``-.string``) in guitar
    mode instead of being re-struck (piano mode re-articulates), durations
    use ``{d}``/``{dd}`` dots instead of tie chains where possible, and
-   notes crossing barlines split with ties.
+   notes crossing barlines split with ties. On the audio path the number of
+   simultaneously carried-over ties per beat -- including beats that start
+   at a barline -- is capped (bass, highest, and most recent survive) so
+   long ``basic-pitch`` sustains cannot hog strings 1-5 and force new notes
+   onto absurd frets, and adjacent identical pure-tie beats coalesce into
+   one longer tie beat when the combined duration is representable.
 7. Guitar fingering: ``fret.string`` positions via ``tuttut`` (Viterbi) when
    available, with a deterministic first-position fallback. Newly struck
    notes never share a string with a held (tied) note: they are re-fingered
-   onto a free string, or the held note's tie is terminated first.
+   onto a free string, or the held note's tie is terminated first. On the
+   audio path a post-fingering playability guard validates tuttut's ACTUAL
+   assigned frets (no fret above the ``max_fret_audio`` ceiling, no
+   non-open span beyond ``max_chord_fret_span``, no note parked far above
+   its lowest available position); violating events fall back per-event to
+   the first-position mapping. Held-note collision re-fingering follows the
+   same jump/span limits on the audio path: rather than re-fingering a new
+   note onto a string that would jump more than 4 frets above its natural
+   position or break the beat's non-open span, the blocking tie is
+   terminated and the note keeps its natural position.
 8. Emit alphaTex in the exact dialect enforced by ``alphatex_validator.py``.
 
 The alphaTex string is the single source of truth for the frontend
@@ -46,7 +67,9 @@ The alphaTex string is the single source of truth for the frontend
 
 from __future__ import annotations
 
+import bisect
 import math
+import statistics
 from dataclasses import dataclass, field
 from fractions import Fraction
 from pathlib import Path
@@ -86,6 +109,41 @@ _LEAD_WEIGHT_CONTINUITY = 0.10
 # AND longer: weak, brief overtone leaks lose to the real melody, while a
 # loud, shorter high melody note still beats a softer, longer bass note.
 _LEAD_OVERTONE_PENALTY = 0.3
+# Audio beat-synchronous quantization (Step 3.6): relative tolerance around
+# the 0.5x / 1x / 2x relations when deciding whether the manual BPM and the
+# detected audio tempo describe the same pulse (possibly a tempo "octave"
+# apart).
+_RECONCILE_TOLERANCE = 0.20
+# A usable dynamic grid needs at least this many beats...
+_MIN_DYNAMIC_BEATS = 4
+# ... and must span at least this many seconds (roughly 3 s of audio at
+# moderate tempi, minus the head/tail beats the tracker does not lock onto).
+_MIN_DYNAMIC_SPAN_S = 2.0
+# After half-time thinning the beat mapper still needs at least one
+# interval to interpolate over.
+_MIN_ACTIVE_BEATS = 2
+# Post-fingering playability guard (audio path): tuttut sometimes parks a
+# hand at frets 5-10 (or even 21) even though a much lower position exists
+# -- e.g. "(0.1 0.2 21.3 21.5)" where every MIDI pitch passed the
+# MAX_GUITAR_FRET_AUDIO ceiling but the CHOSEN frets did not (21.3 = E5 =
+# MIDI 76, 21.5 = F#4 = MIDI 66). A note is "stuck" when its assigned fret
+# is more than this many frets above the lowest fret the pitch can take on
+# ANY string (ignoring same-chord occupations, because rejection re-voices
+# the whole event via the deterministic first-position fallback).
+_TUTTUT_FRET_JUMP_MAX = 4
+# Compact-grip exemption for the stuck-hand rule above: a chord whose
+# non-open fret span is at most this wide AND that contains at least one
+# note anchored within 1 fret of its own lowest available position is a
+# valid grip up the neck (the anchored note's minimum forces that hand
+# position), not a stuck hand. Without this, (9.1 7.4) (C#5 + A3) was
+# rejected and the first-position fallback produced the impossible
+# (9.1 2.3) 7-fret stretch.
+_COMPACT_GRIP_SPAN = 3
+# Tie decluttering (audio path): maximum simultaneously carried-over (tied)
+# strings per beat. Long basic-pitch sustains otherwise hog strings 1-5 for
+# dozens of beats, emitting unreadable walls of "(-.2 -.3 -.4 -.5 -.6).8"
+# pure-tie chords and forcing newly struck notes onto absurd frets.
+_MAX_CARRIED_TIES = 3
 
 
 @dataclass
@@ -186,6 +244,7 @@ def convert_midi_to_alphatex(
     lead_cluster_window_s: float = 0.05,
     max_fret_audio: int | None = None,
     drop_high_out_of_range: bool = False,
+    beat_times: list[float] | None = None,
 ) -> ConversionResult:
     """Convert a (transcribed) MIDI into a validated alphaTex document.
 
@@ -232,13 +291,29 @@ def convert_midi_to_alphatex(
             the audio transcription path (guitar only). When set, notes
             above MIDI ``64 + max_fret_audio`` are dropped before
             quantization with a warning count (high-fret ghost artifacts
-            instead of octave-folded wrong pitches). ``None`` (clean MIDI
-            uploads) keeps the full 0-22 fret range with octave folding.
+            instead of octave-folded wrong pitches), AND tuttut's actual
+            assigned frets are post-checked (no fret above the ceiling, no
+            non-open span beyond ``max_chord_fret_span``, no note far above
+            its lowest available position) with a per-event first-position
+            fallback for violations. ``None`` (clean MIDI
+            uploads) keeps the full 0-22 fret range with octave folding and
+            skips the post-fingering guard.
         drop_high_out_of_range: Drop notes above the guitar range (MIDI
             40-86) instead of octave-folding them down. Use on the audio
             transcription path, where pitches above MIDI 86 are almost
             always overtone artifacts; clean MIDI uploads keep octave
             folding.
+        beat_times: Optional audio beat times in seconds (the audio
+            transcription path extracts them from the WAV via librosa; the
+            direct MIDI upload path never passes them). When supplied,
+            quantization snaps notes onto this DYNAMIC beat-synchronous
+            grid instead of the fixed grid: the grid is reconciled with
+            ``bpm`` -- subdivided, kept, or thinned at ~0.5x/1x/2x within
+            ±20%, or folded into the preferred range when ``bpm`` is None --
+            and the ``\\tempo`` header uses the exact manual ``bpm``
+            whenever it reconciles (the rounded median BPM of the active
+            grid otherwise). Degenerate or unreconcilable grids fall back
+            to the fixed grid with a warning.
 
     Returns:
         A ``ConversionResult`` with the alphaTex source and human readable warnings.
@@ -307,7 +382,25 @@ def convert_midi_to_alphatex(
         )
 
     # --- tempo --------------------------------------------------------------
-    if bpm is not None:
+    # Beat-synchronous quantization (Step 3.6): when real ``beat_times`` are
+    # supplied they are reconciled against the manual/estimated tempo into
+    # the ACTIVE grid used for quantization; the \tempo header follows the
+    # exact manual BPM whenever it reconciles (0.5x/1x/2x within ±20%),
+    # otherwise the active grid's rounded median BPM.
+    dynamic_beats: list[float] | None = None
+    if beat_times is not None:
+        dynamic_beats, dynamic_bpm, beat_note = _reconcile_beats(
+            beat_times, bpm, bpm_preferred_min, bpm_preferred_max
+        )
+        if beat_note:
+            warnings.append(beat_note)
+
+    if dynamic_beats is not None:
+        # dynamic_bpm is not None whenever dynamic_beats is not None
+        # (invariant of _reconcile_beats).
+        resolved_bpm = int(dynamic_bpm)
+        offset_s = 0.0  # phase comes from the beat mapper, not an offset
+    elif bpm is not None:
         # Manual tempo: never folded and never phase-shifted.
         resolved_bpm = int(bpm)
         offset_s = 0.0
@@ -325,7 +418,14 @@ def convert_midi_to_alphatex(
 
     # --- quantization + guitar chord sanity ---------------------------------
     events = _quantize_events(
-        merged_notes, resolved_bpm, grid, offset_s, instrument, mode, warnings
+        merged_notes,
+        resolved_bpm,
+        grid,
+        offset_s,
+        instrument,
+        mode,
+        warnings,
+        beat_times=dynamic_beats,
     )
     if instrument == "guitar":
         _clamp_pitches_to_guitar(
@@ -361,7 +461,11 @@ def convert_midi_to_alphatex(
     if instrument == "guitar" and events:
         if use_tuttut:
             tuttut_result, tuttut_reason = _tuttut_fingerings(
-                events, resolved_bpm, grid
+                events,
+                resolved_bpm,
+                grid,
+                max_fret_audio=max_fret_audio,
+                max_span=max_chord_fret_span,
             )
             if tuttut_result is None:
                 fallback = (
@@ -388,8 +492,29 @@ def convert_midi_to_alphatex(
             fingerings[ev.start] = mapping
 
     # --- segmentation: ties, dotted durations, barlines ----------------------
+    # Tie decluttering (Step 3.7) is audio-path only (drop_high_out_of_range
+    # marks the basic-pitch path): direct .mid uploads keep the historical
+    # unlimited-tie behavior byte-for-byte. The stricter collision
+    # re-fingering (terminate instead of an out-of-guard re-fingering) is
+    # gated on the audio fret ceiling being set, like the post-fingering
+    # guard.
     segments = _build_segments(
-        events, fingerings, measure_units, max_units, instrument, warnings
+        events,
+        fingerings,
+        measure_units,
+        max_units,
+        instrument,
+        warnings,
+        max_carried_ties=(
+            _MAX_CARRIED_TIES
+            if (drop_high_out_of_range and instrument == "guitar")
+            else None
+        ),
+        refinger_limits=(
+            (_TUTTUT_FRET_JUMP_MAX, max_chord_fret_span)
+            if (max_fret_audio is not None and instrument == "guitar")
+            else None
+        ),
     )
     _enforce_unique_strings(segments, instrument, warnings)
     measures = _build_measures(segments, measure_units, grid, instrument)
@@ -533,6 +658,236 @@ def _estimate_bpm_beat_track(
         )
     warnings.append(note + ".")
     return bpm, offset
+
+
+# --- Step 3.6: audio beat-synchronous quantization ----------------------------
+#
+# When the audio path extracts real beat times (transcriber._extract_beat_times
+# via librosa onset_strength + beat_track), quantization snaps note
+# onsets/ends onto that DYNAMIC grid instead of a fixed seconds-per-unit
+# grid, so rubato drift disappears. The detected grid is first reconciled
+# with the tempo the user asked for (see _reconcile_beats).
+
+
+def _sanitize_beat_times(times: object) -> list[float] | None:
+    """Validate/clean raw beat times into a usable, strictly increasing grid.
+
+    Accepts any iterable of seconds (lists, tuples, numpy arrays): non-finite
+    and negative values are dropped, any beat that does not strictly increase
+    the sequence is discarded, and the result must contain at least
+    ``_MIN_DYNAMIC_BEATS`` beats spanning at least ``_MIN_DYNAMIC_SPAN_S``
+    seconds (roughly 3 s of audio at moderate tempi). Returns ``None`` when
+    the grid is unusable -- never raises.
+    """
+    if times is None:
+        return None
+    try:
+        iterator = iter(times)
+    except TypeError:
+        return None
+    clean: list[float] = []
+    for value in iterator:
+        try:
+            t = float(value)
+        except (TypeError, ValueError):
+            continue
+        if not math.isfinite(t) or t < 0.0:
+            continue
+        if clean and t <= clean[-1]:
+            continue
+        clean.append(t)
+    if len(clean) < _MIN_DYNAMIC_BEATS or clean[-1] - clean[0] < _MIN_DYNAMIC_SPAN_S:
+        return None
+    return clean
+
+
+def _median_period(beats: list[float]) -> float:
+    """Median inter-beat interval in seconds (beats strictly increase)."""
+    return float(statistics.median([b - a for a, b in zip(beats, beats[1:])]))
+
+
+def _thin_beats(beats: list[float], parity: int = 0) -> list[float]:
+    """Keep every other beat (half-time grid thinning).
+
+    Used when the detected grid is twice as fast as the reconciled tempo
+    (the tracker locked onto a double-speed pulse, or the user's BPM is half
+    the detected one). ``parity=0`` (the default) keeps the FIRST detected
+    beat as the phase anchor: librosa's first beat is where it locked the
+    downbeat phase, so keeping it preserves the score's beat-1 alignment.
+    """
+    return beats[parity::2]
+
+
+def _subdivide_beats(beats: list[float]) -> list[float]:
+    """Insert midpoints between consecutive beats (double-time subdivision).
+
+    Used when the detected grid is half as fast as the reconciled tempo; the
+    interpolated midpoints give the quantizer the finer pulse the manual BPM
+    implies while staying exactly on the detected phase.
+    """
+    out: list[float] = []
+    for a, b in zip(beats, beats[1:]):
+        out.append(a)
+        out.append((a + b) / 2.0)
+    out.append(beats[-1])
+    return out
+
+
+def _make_beat_mapper(beats: list[float]):
+    """Build a piecewise-linear seconds -> beat-position mapper.
+
+    Between two adjacent audio beats the position is interpolated linearly
+    (audio beat ``k`` maps to position ``k``), so every detected beat lands
+    on a whole beat of the score grid regardless of rubato. Outside the
+    detected span BOTH ends extrapolate with the MEDIAN beat period: the
+    first/last intervals are frequent outliers (pickup rush, final
+    ritardando), and a positive median period also guarantees the mapper
+    stays strictly increasing, so ``start`` and ``end`` positions can never
+    invert under strong rubato.
+    """
+    median_period = _median_period(beats)
+
+    def mapper(t: float) -> float:
+        if t <= beats[0]:
+            return (t - beats[0]) / median_period
+        if t >= beats[-1]:
+            return float(len(beats) - 1) + (t - beats[-1]) / median_period
+        i = bisect.bisect_right(beats, t) - 1
+        return i + (t - beats[i]) / (beats[i + 1] - beats[i])
+
+    return mapper
+
+
+def _reconcile_beats(
+    beat_times: list[float] | None,
+    manual_bpm: int | None,
+    preferred_min: float,
+    preferred_max: float,
+) -> tuple[list[float] | None, int | None, str | None]:
+    """Reconcile the detected audio beat grid with the requested tempo.
+
+    Returns ``(active_beats, header_bpm, note)``: ``active_beats`` is the
+    grid quantization should use (``None`` = fall back to the fixed grid),
+    ``header_bpm`` the ``\\tempo`` value, and ``note`` a concise
+    human-readable mode summary (``None`` when there is nothing to report).
+
+    Reconciliation rules:
+
+    * ``manual_bpm`` reconciles with the detected median tempo at ~1x, ~2x,
+      or ~0.5x (within ±20%): the grid is kept / thinned / subdivided
+      accordingly and stays dynamic, while the ``\\tempo`` header uses the
+      EXACT manual BPM (the user's intent wins the header; the active grid
+      median is reported alongside in the warning).
+    * ``manual_bpm`` unrelated to the detected tempo: fixed grid at the
+      manual BPM, with a warning.
+    * no ``manual_bpm``: the detected grid is folded into the preferred BPM
+      range (subdivide when too slow, thin when too fast) exactly like
+      ``_fold_bpm`` folds a tempo estimate, and the header is the ROUNDED
+      MEDIAN BPM of the active (folded) grid.
+    * Degenerate grids (fewer than 4 beats, non-increasing, span under 2 s)
+      or an active dynamic tempo outside 20-400 BPM fall back to the fixed
+      grid.
+    """
+    beats = _sanitize_beat_times(beat_times)
+    if beats is None:
+        return None, None, (
+            "Audio beat tracking produced an unusable beat grid (fewer than "
+            f"{_MIN_DYNAMIC_BEATS} beats, non-increasing, or spanning under "
+            f"{_MIN_DYNAMIC_SPAN_S:.0f} s); quantized on the fixed tempo grid."
+        )
+    detected_bpm = 60.0 / _median_period(beats)
+
+    if manual_bpm is not None:
+        ratio = detected_bpm / float(manual_bpm)
+        target = None
+        for candidate in (1.0, 2.0, 0.5):
+            if abs(ratio / candidate - 1.0) <= _RECONCILE_TOLERANCE:
+                target = candidate
+                break
+        if target is None:
+            return None, None, (
+                f"Detected audio tempo ~{detected_bpm:.0f} BPM is unrelated "
+                f"to the manual {manual_bpm} BPM (not ~0.5x/1x/2x); "
+                f"quantized on the fixed {manual_bpm} BPM grid instead."
+            )
+        if target == 2.0:
+            active = _thin_beats(beats)
+            prefix = (
+                f"Detected audio tempo ~{detected_bpm:.0f} BPM is about "
+                f"twice the manual {manual_bpm} BPM; thinned the dynamic "
+                "beat-synchronous grid to every other beat"
+            )
+        elif target == 0.5:
+            active = _subdivide_beats(beats)
+            prefix = (
+                f"Detected audio tempo ~{detected_bpm:.0f} BPM is about half "
+                f"the manual {manual_bpm} BPM; subdivided the dynamic "
+                "beat-synchronous grid at beat midpoints"
+            )
+        else:
+            active = list(beats)
+            prefix = (
+                f"Manual BPM {manual_bpm} matched the detected audio tempo "
+                f"(~{detected_bpm:.0f} BPM); kept the dynamic "
+                "beat-synchronous grid"
+            )
+        if len(active) < _MIN_ACTIVE_BEATS:
+            return None, None, (
+                "Dynamic beat grid collapsed to fewer than "
+                f"{_MIN_ACTIVE_BEATS} beats during reconciliation; "
+                "quantized on the fixed tempo grid."
+            )
+        active_bpm = 60.0 / _median_period(active)
+        if not 20 <= active_bpm <= 400:
+            return None, None, (
+                f"Dynamic grid tempo ~{active_bpm:.0f} BPM is outside the "
+                "supported 20-400 range; quantized on the fixed tempo grid."
+            )
+        note = (
+            f"{prefix} (active median ~{active_bpm:.0f} BPM) with the tempo "
+            f"header at the manual {manual_bpm} BPM."
+        )
+        return active, int(manual_bpm), note
+
+    # No manual BPM: fold the detected grid into the preferred BPM range
+    # (subdivide when too slow, thin when too fast), like _fold_bpm.
+    active = list(beats)
+    folded_bpm = detected_bpm
+    folded = False
+    for _ in range(2):
+        if folded_bpm < preferred_min:
+            folded_bpm *= 2.0
+            active = _subdivide_beats(active)
+            folded = True
+        elif folded_bpm > preferred_max:
+            folded_bpm /= 2.0
+            active = _thin_beats(active)
+            folded = True
+        else:
+            break
+    if len(active) < _MIN_ACTIVE_BEATS:
+        return None, None, (
+            "Dynamic beat grid collapsed to fewer than "
+            f"{_MIN_ACTIVE_BEATS} beats during folding; quantized on the "
+            "fixed tempo grid."
+        )
+    header_bpm = int(round(60.0 / _median_period(active)))
+    if not 20 <= header_bpm <= 400:
+        return None, None, (
+            f"Dynamic grid tempo ~{header_bpm} BPM is outside the supported "
+            "20-400 range; quantized on the fixed tempo grid."
+        )
+    note = (
+        "Quantized on the dynamic audio beat-synchronous grid "
+        f"(~{header_bpm} BPM median active grid tempo"
+    )
+    if folded:
+        note += (
+            f"; folded from ~{detected_bpm:.0f} BPM to stay within the "
+            f"preferred {int(preferred_min)}-{int(preferred_max)} BPM range"
+        )
+    note += ")."
+    return active, header_bpm, note
 
 
 def _collect_notes(pm: pretty_midi.PrettyMIDI, warnings: list[str]) -> list[_RawNote]:
@@ -836,8 +1191,27 @@ def _quantize_events(
     instrument: str,
     mode: str,
     warnings: list[str],
+    beat_times: list[float] | None = None,
 ) -> list[_Event]:
     """Snap note onsets/ends to the grid and merge simultaneous notes.
+
+    With ``beat_times`` (the reconciled audio beat grid), seconds are mapped
+    through a piecewise-linear beat mapper instead of a fixed
+    ``seconds_per_unit``: every audio beat maps to a whole beat of grid
+    units, so rubato drift disappears. ``start`` and ``end`` go through the
+    SAME mapper (and the same whole-beat shift), so all downstream
+    durations -- including the pre-clip durations compared by
+    ``_enforce_single_note`` in lead mode, which runs BEFORE
+    ``_clip_notes_at_next_onset`` -- stay in one consistent unit system, and
+    the strictly increasing mapper guarantees no start/end inversion under
+    strong rubato (a note mapping to less than half a grid unit still gets
+    the minimum audible duration of one unit).
+
+    Notes before the first audio beat extrapolate to negative beat
+    positions; instead of clamping them onto slot 0 (which would pile a
+    whole pickup intro onto beat 1), the grid is shifted forward by whole
+    beats so the earliest note lands inside the first beat, every later beat
+    stays beat-aligned, and relative slot spacing is preserved exactly.
 
     Guitar mode keeps per-note ends so sustained notes can continue as ties
     across later onsets. Piano mode (whose output must stay a clean
@@ -847,12 +1221,39 @@ def _quantize_events(
     in ``_clip_notes_at_next_onset`` -- after ``_enforce_single_note``, so
     the slot competition can still compare real pre-clip durations.
     """
-    seconds_per_unit = 60.0 / (bpm * grid)
+    if beat_times is not None:
+        mapper = _make_beat_mapper(beat_times)
+        positions = [(mapper(n.start), mapper(n.end)) for n in notes]
+        beat_shift = 0.0
+        if positions:
+            earliest = min(p[0] for p in positions)
+            if earliest < 0.0:
+                # Whole-beat shift: beats stay beat-aligned in the score and
+                # pickup spacing is preserved (no crushed negative slots).
+                beat_shift = float(math.ceil(-earliest))
+        unit_pairs = [
+            (
+                max(0, int(round((s + beat_shift) * grid))),
+                max(0, int(round((e + beat_shift) * grid))),
+            )
+            for s, e in positions
+        ]
+    else:
+        seconds_per_unit = 60.0 / (bpm * grid)
+        unit_pairs = [
+            (
+                max(0, int(round((n.start - offset_s) / seconds_per_unit))),
+                max(0, int(round((n.end - offset_s) / seconds_per_unit))),
+            )
+            for n in notes
+        ]
+
     chords: dict[int, dict[int, tuple[int, int]]] = {}
-    for note in notes:
-        start_u = max(0, int(round((note.start - offset_s) / seconds_per_unit)))
-        end_u = max(0, int(round((note.end - offset_s) / seconds_per_unit)))
+    for note, (start_u, end_u) in zip(notes, unit_pairs):
         if end_u <= start_u:
+            # Guard against zero/negative durations (short notes under a
+            # slow grid unit, or rounding to the same unit): every kept
+            # note gets the minimum audible duration of one grid unit.
             end_u = start_u + 1
         entry = chords.setdefault(start_u, {})
         prev_end, prev_vel = entry.get(note.pitch, (0, 0))
@@ -1153,7 +1554,11 @@ def _free_fingering(
 
 
 def _tuttut_fingerings(
-    events: list[_Event], bpm: int, grid: int
+    events: list[_Event],
+    bpm: int,
+    grid: int,
+    max_fret_audio: int | None = None,
+    max_span: int = 5,
 ) -> tuple[dict[int, dict[int, tuple[int, int]]] | None, str | None]:
     """Map event pitches to ``{pitch: (alphaTex string, fret)}`` via tuttut.
 
@@ -1165,15 +1570,26 @@ def _tuttut_fingerings(
     20 frets (MIDI 40-84), which makes its internal out-of-bounds fix
     octave-fold pitches 85/86 and breaks the event alignment.
 
+    When ``max_fret_audio`` is set (the audio transcription path), every
+    aligned event additionally passes :func:`_tuttut_entry_playable`, a
+    post-fingering guard on tuttut's ACTUAL assigned frets: the MIDI-pitch
+    ceiling alone cannot catch voicings like ``(0.1 0.2 21.3 21.5)`` where
+    every pitch is at or below ``64 + max_fret_audio`` but the chosen frets
+    are not. Rejected events are simply omitted from the returned dict, so
+    the caller falls back per-event to the deterministic first-position
+    mapping exactly like re-voiced events do. Direct ``.mid``/``.midi``
+    uploads (``max_fret_audio=None``) skip the guard entirely and keep
+    tuttut's voicings unchanged.
+
     Returns ``(fingerings, None)`` on full success; ``(fingerings,
-    reason)`` when only some events could not be aligned (tuttut re-voiced
-    them; their absence from the returned dict makes the caller fall back
-    per-event to the deterministic fret-distance fingering, which preserves
-    the exact event pitches and enforces unique strings, at most 6 per
-    event); or ``(None, reason)`` when tuttut cannot be imported, crashes,
-    or returns a mismatched event count -- in that case the whole score
-    falls back. The reason is reported to the caller instead of being
-    silently swallowed. Never raises.
+    reason)`` when only some events could not be aligned or failed the
+    post-fingering guard (their absence from the returned dict makes the
+    caller fall back per-event to the deterministic fret-distance
+    fingering, which preserves the exact event pitches and enforces unique
+    strings, at most 6 per event); or ``(None, reason)`` when tuttut cannot
+    be imported, crashes, or returns a mismatched event count -- in that
+    case the whole score falls back. The reason is reported to the caller
+    instead of being silently swallowed. Never raises.
     """
     try:
         from pretty_midi import note_name_to_number
@@ -1215,6 +1631,7 @@ def _tuttut_fingerings(
 
     result: dict[int, dict[int, tuple[int, int]]] = {}
     mismatches = 0
+    post_rejects = 0
     for ev, notes in zip(events, chords):
         entry: dict[int, tuple[int, int]] = {}
         try:
@@ -1233,14 +1650,112 @@ def _tuttut_fingerings(
             # unique strings, at most 6 per event) for the re-voiced ones.
             mismatches += 1
             continue
+        if max_fret_audio is not None and not _tuttut_entry_playable(
+            entry, max_fret_audio, max_span
+        ):
+            # The chosen frets are unplayable even though every MIDI pitch
+            # passed the ceiling: omit the event so the caller's per-event
+            # loop re-voices it with the first-position mapping.
+            post_rejects += 1
+            continue
         result[ev.start] = entry
+    problems: list[str] = []
     if mismatches:
+        problems.append(
+            f"tuttut re-voiced {mismatches} of {len(events)} events (its "
+            "fretboard tuning does not cover every pitch)"
+        )
+    if post_rejects:
+        problems.append(
+            f"the post-fingering playability guard rejected {post_rejects} of "
+            f"{len(events)} events (assigned fret above the audio ceiling "
+            f"{max_fret_audio}, a non-open fret span over {max_span} frets, or "
+            f"a fret more than {_TUTTUT_FRET_JUMP_MAX} above the lowest "
+            "available position)"
+        )
+    if problems:
         return result, (
-            f"tuttut re-voiced {mismatches} of {len(events)} events "
-            "(its fretboard tuning does not cover every pitch); those "
-            "events use the deterministic fret-distance fallback"
+            "; also ".join(problems)
+            + "; those events use the deterministic fret-distance fallback"
         )
     return result, None
+
+
+def _min_available_fret(pitch: int) -> int:
+    """Lowest fret the pitch can take on ANY string (all strings free).
+
+    Used by the post-fingering guard's "stuck hand" check: same-chord string
+    occupations are deliberately ignored, because a rejected event is
+    re-voiced as a whole by the deterministic first-position fallback.
+    Returns 0 (never rejects) for a pitch outside the fretboard range,
+    which cannot happen after ``_clamp_pitches_to_guitar``.
+    """
+    candidates = [
+        pitch - GUITAR_OPEN_STRINGS[s]
+        for s in range(1, 7)
+        if 0 <= pitch - GUITAR_OPEN_STRINGS[s] <= MAX_FRET
+    ]
+    return min(candidates) if candidates else 0
+
+
+def _tuttut_entry_playable(
+    entry: dict[int, tuple[int, int]],
+    max_fret_audio: int,
+    max_span: int,
+) -> bool:
+    """Post-fingering playability check on tuttut's ACTUAL assigned frets.
+
+    The audio-path fret ceiling (``_drop_above_audio_fret_ceiling``) and the
+    chord-span pruning (``_prune_wide_chords``) both judge MIDI pitches /
+    first-position estimates, so they cannot catch voicings where tuttut
+    parks the hand high even though every pitch is in range -- the observed
+    ``风之诗`` failures ``(0.1 0.2 21.3 21.5).8`` (frets 21 with a
+    ``max_fret_audio`` of 12) and ``(-.1 10.2 4.3 -.5 0.6).8`` (6-fret
+    non-open stretch). An event's mapping is rejected when any of these
+    holds:
+
+    * a chosen fret is above ``max_fret_audio``;
+    * the non-open fret span (open strings excluded, like
+      ``_fret_span``) exceeds ``max_span``;
+    * a note's chosen fret is more than ``_TUTTUT_FRET_JUMP_MAX`` above
+      the lowest fret its pitch can take on any string -- a "stuck hand"
+      at frets 5-7 when frets 0-2 exist (``7.4 5.5 5.6`` instead of
+      ``2.3 0.4 0.5``). This rule is exempted ONLY for a COMPACT GRIP: the
+      chord has at least two fretted (non-open) notes, its non-open span is
+      at most ``_COMPACT_GRIP_SPAN``, and at least one FRETTED note sits
+      within 1 fret of its own minimum -- that note forces the hand
+      position and the shape is playable up the neck, e.g. C#5 + A3 as
+      ``(9.1 7.4)``, where C#5's lowest ``<= max_fret_audio`` position IS
+      fret 9 on string 1; rejecting it would fall back to the wider
+      first-position stretch ``(9.1 2.3)``. An open string never anchors
+      (``(0.1 7.4)`` stays rejected), and the ceiling/span checks above
+      always apply.
+    """
+    frets = [fret for (_string, fret) in entry.values()]
+    if any(fret > max_fret_audio for fret in frets):
+        return False
+    fretted = [f for f in frets if f > 0]
+    if len(fretted) >= 2 and max(fretted) - min(fretted) > max_span:
+        return False
+    # Compact-grip exemption (see the docstring bullet above): at least two
+    # fretted notes, a tight non-open shape, and a FRETTED anchor note
+    # within 1 fret of its own minimum (the ``if fret > 0`` filter keeps an
+    # open string from falsely anchoring an unnecessarily high note).
+    compact_grip = (
+        len(fretted) >= 2
+        and max(fretted) - min(fretted) <= _COMPACT_GRIP_SPAN
+        and any(
+            fret <= _min_available_fret(pitch) + 1
+            for pitch, (_string, fret) in entry.items()
+            if fret > 0
+        )
+    )
+    if compact_grip:
+        return True
+    for pitch, (_string, fret) in entry.items():
+        if fret > _min_available_fret(pitch) + _TUTTUT_FRET_JUMP_MAX:
+            return False
+    return True
 
 
 def _split_dotted(total: int, cap: int) -> list[tuple[int, int]]:
@@ -1296,6 +1811,72 @@ def _continuation(
     return content
 
 
+def _cap_carried_ties(active: dict[int, _ActiveSpan], at: int, cap: int) -> int:
+    """Drop stale carried-over ties beyond ``cap``; returns how many dropped.
+
+    Spans started strictly before ``at`` count as carried over: the bass tie
+    (lowest pitch) and the highest tie always survive, and the remaining
+    slots go to the most recently started ties (louder and higher on ties,
+    for deterministic ordering). Dropped spans stop sounding at ``at`` --
+    they keep the ties already rendered before ``at`` and free their strings
+    immediately after. Used at every change point and at beats starting on
+    a barline (see ``_build_segments``), both on the audio path only.
+    """
+    carried = [s for s in active.values() if s.start < at]
+    if len(carried) <= cap:
+        return 0
+    keep: set[int] = set()
+    keep.add(id(min(carried, key=lambda s: s.pitch)))
+    keep.add(id(max(carried, key=lambda s: s.pitch)))
+    rest = sorted(
+        (s for s in carried if id(s) not in keep),
+        key=lambda s: (-s.start, -s.velocity, -s.pitch),
+    )
+    for span in rest[: cap - len(keep)]:
+        keep.add(id(span))
+    dropped = 0
+    for span in carried:
+        if id(span) not in keep:
+            span.end = at
+            active.pop(span.string, None)
+            dropped += 1
+    return dropped
+
+
+def _active_content(
+    active: dict[int, _ActiveSpan], t: int
+) -> tuple[_SegmentNote, ...]:
+    """Render the currently sounding spans as beat content (string-sorted).
+
+    Spans started strictly before ``t`` render as carried-over ties.
+    """
+    return tuple(
+        _SegmentNote(
+            pitch=span.pitch, string=span.string, fret=span.fret,
+            tie=span.start < t, velocity=span.velocity,
+        )
+        for span in (active[key] for key in sorted(active))
+    )
+
+
+def _beats_new_note_span(
+    active: dict[int, _ActiveSpan], t: int, candidate_fret: int
+) -> int:
+    """Non-open fret span of the beat's newly struck notes plus a candidate.
+
+    Held ties are excluded: only notes struck at change point ``t`` (already
+    placed) plus the candidate re-fingering count, mirroring the
+    ``max_chord_fret_span`` rule the post-fingering guard applies to whole
+    events (open strings excluded from the span).
+    """
+    frets = [s.fret for s in active.values() if s.start == t and s.fret > 0]
+    if candidate_fret > 0:
+        frets.append(candidate_fret)
+    if len(frets) < 2:
+        return 0
+    return max(frets) - min(frets)
+
+
 def _build_segments(
     events: list[_Event],
     fingerings: dict[int, dict[int, tuple[int, int]]],
@@ -1303,6 +1884,8 @@ def _build_segments(
     max_units: int,
     instrument: str,
     warnings: list[str],
+    max_carried_ties: int | None = None,
+    refinger_limits: tuple[int, int] | None = None,
 ) -> list[_Segment]:
     """Slice quantized notes into measure-safe beats with ties and dots.
 
@@ -1313,6 +1896,29 @@ def _build_segments(
     its own fingering when the string is free, is re-fingered onto another
     free string when occupied, and only when no string is free does the
     held note's tie get terminated (like a real re-strike on guitar).
+
+    When ``max_carried_ties`` is set (the audio path), the number of
+    simultaneously carried-over ties per beat is capped -- at change points
+    BEFORE new notes claim their strings, and at every beat starting on a
+    barline, so a chord ringing across a barline cannot bypass the cap on
+    beat 1 of the new bar. The bass tie, the highest tie, and the most
+    recently started ties survive; older stale inner ties are terminated so
+    strings free up quickly instead of forcing new notes into absurd
+    high-fret gymnastics. Afterwards adjacent identical pure-tie beats
+    coalesce into one longer tie beat where the combined duration is a
+    single representable duration part inside one measure (barline splits
+    stay intact).
+
+    When ``refinger_limits`` is set to ``(fret_jump_max, span_max)`` (the
+    audio path, ``max_fret_audio`` present), collision re-fingering is
+    tightened to the same playability rules as the post-fingering guard: a
+    re-fingering that would jump more than ``fret_jump_max`` frets above the
+    note's natural fret (5.1 -> 10.2, or the domino 2.3 -> 7.4 -> 5.5 ->
+    5.6) or push the beat's newly struck notes beyond a ``span_max``
+    non-open fret span (0.2 -> 4.3 next to 12.1) is rejected, and the
+    blocking tie is terminated instead so the note keeps its natural
+    position. Without it (direct ``.mid`` uploads) the relaxed historical
+    guards apply and the output is unchanged.
     """
     if not events:
         return []
@@ -1327,11 +1933,21 @@ def _build_segments(
     reassignments = 0
     terminations = 0
     fret_cap_terminations = 0
+    stale_tie_drops = 0
+    carried_tie_cap = (
+        max(2, int(max_carried_ties)) if max_carried_ties is not None else None
+    )
 
     for t, next_t in zip(change_points, change_points[1:]):
         # Retire spans that stopped sounding at or before t.
         for span in [s for s in active.values() if s.end <= t]:
             active.pop(span.string, None)
+
+        # Step 3.7 tie declutter: cap the simultaneously carried-over ties
+        # BEFORE new notes claim their strings, so freed strings are
+        # immediately available to low-position fingerings.
+        if carried_tie_cap is not None:
+            stale_tie_drops += _cap_carried_ties(active, t, carried_tie_cap)
 
         ev = events_by_start.get(t)
         if ev is not None:
@@ -1347,7 +1963,31 @@ def _build_segments(
                     string, fret = base
                 else:
                     base_fret = base[1] if base is not None else None
-                    alternative = _free_fingering(note.pitch, occupied, base_fret)
+                    # Audio path (refinger_limits set): the relaxed jump
+                    # guard of 5 frets let re-fingerings like 5.1 -> 10.2
+                    # (jump 5) and the domino 2.3 -> 7.4 -> 5.5 -> 5.6 slip
+                    # through, and no span rule applied to the re-fingered
+                    # note at all (0.2 -> 4.3 next to 12.1 = 8-fret span).
+                    # Tighten both to the post-fingering guard's rules: a
+                    # re-fingering may jump at most refinger_limits[0] frets
+                    # above the natural fret and must keep the beat's newly
+                    # struck notes within a refinger_limits[1]-fret non-open
+                    # span; otherwise the blocking tie is terminated instead
+                    # and the note keeps its natural position.
+                    jump_limit = (
+                        refinger_limits[0]
+                        if refinger_limits is not None
+                        else _MAX_FRET_JUMP
+                    )
+                    alternative = _free_fingering(
+                        note.pitch, occupied, base_fret, max_fret_jump=jump_limit
+                    )
+                    if alternative is not None and refinger_limits is not None:
+                        if (
+                            _beats_new_note_span(active, t, alternative[1])
+                            > refinger_limits[1]
+                        ):
+                            alternative = None
                     if alternative is not None:
                         string, fret = alternative
                         reassignments += 1
@@ -1377,13 +2017,7 @@ def _build_segments(
                     velocity=note.velocity, string=string, fret=fret,
                 )
 
-        content = tuple(
-            _SegmentNote(
-                pitch=span.pitch, string=span.string, fret=span.fret,
-                tie=span.start < t, velocity=span.velocity,
-            )
-            for span in (active[key] for key in sorted(active))
-        )
+        content = _active_content(active, t)
         if not content:
             continue  # gap between notes; rendered as rests later
 
@@ -1392,6 +2026,21 @@ def _build_segments(
         while cursor < next_t:
             measure_end = (cursor // measure_units + 1) * measure_units
             piece_end = min(next_t, measure_end)
+            if carried_tie_cap is not None and cursor % measure_units == 0:
+                # Step 3.7 blind spot: barline pure-tie beats bypassed the
+                # change-point cap -- the cap only runs at change points, so
+                # a chord ringing across a barline (or struck just before one
+                # with the next change point beyond it) emitted all of its
+                # ties on beat 1 of the new bar. Apply the same cap to every
+                # piece starting on a barline; at the interval's own start
+                # (cursor == t) this is an idempotent no-op because the
+                # change-point cap already ran there.
+                dropped = _cap_carried_ties(active, cursor, carried_tie_cap)
+                if dropped:
+                    stale_tie_drops += dropped
+                    content = _active_content(active, t)
+                    if not content:
+                        break
             for base, dots in _split_dotted(piece_end - cursor, max_units):
                 covered = _dot_units(base, dots)
                 piece_content = (
@@ -1412,17 +2061,83 @@ def _build_segments(
             "colliding with held notes."
         )
     if fret_cap_terminations:
-        warnings.append(
-            f"Terminated {fret_cap_terminations} held-note ties rather than "
-            f"re-fingering new notes above fret {_FREE_FINGERING_MAX_FRET} or "
-            f"more than {_MAX_FRET_JUMP} frets from their natural position."
-        )
+        if refinger_limits is not None:
+            warnings.append(
+                f"Terminated {fret_cap_terminations} held-note ties rather "
+                f"than re-fingering new notes above fret "
+                f"{_FREE_FINGERING_MAX_FRET}, more than {refinger_limits[0]} "
+                f"frets from their natural position, or beyond a "
+                f"{refinger_limits[1]}-fret non-open span on the audio path."
+            )
+        else:
+            warnings.append(
+                f"Terminated {fret_cap_terminations} held-note ties rather than "
+                f"re-fingering new notes above fret {_FREE_FINGERING_MAX_FRET} or "
+                f"more than {_MAX_FRET_JUMP} frets from their natural position."
+            )
     if terminations:
         warnings.append(
             f"Terminated {terminations} held-note ties whose strings were "
             "needed by new notes."
         )
+    if stale_tie_drops:
+        warnings.append(
+            f"Decluttered {stale_tie_drops} stale held-note ties (at most "
+            f"{carried_tie_cap} carried-over ties per beat, including beats "
+            "that start at a barline, are kept: bass, highest, and most "
+            "recent) to free strings for new notes and improve readability."
+        )
+    if carried_tie_cap is not None and instrument == "guitar":
+        segments = _coalesce_pure_tie_segments(segments, measure_units, max_units)
     return segments
+
+
+def _is_pure_tie_content(content: tuple[_SegmentNote, ...]) -> bool:
+    """True when every note in the beat is a carried-over tie."""
+    return bool(content) and all(c.tie for c in content)
+
+
+def _tie_signature(content: tuple[_SegmentNote, ...]) -> tuple[tuple[int, int, int], ...]:
+    """Identity of a tie beat: ``(string, fret, pitch)`` per note, string-sorted."""
+    return tuple((c.string, c.fret, c.pitch) for c in content)
+
+
+def _coalesce_pure_tie_segments(
+    segments: list[_Segment], measure_units: int, max_units: int
+) -> list[_Segment]:
+    """Merge adjacent identical pure-tie beats into one longer tie beat.
+
+    A sustained chord whose sounding span is split only by duration
+    arithmetic (``_split_dotted`` cannot express e.g. 13 units as a single
+    part, so it emits 8+4+1) renders a chain of redundant all-tie beats.
+    When two adjacent beats carry the SAME tie content and their combined
+    duration is a single representable duration part inside one measure,
+    they collapse into one longer tie beat -- the chord's total duration
+    extends cleanly. Splits forced by barlines, or by durations that
+    genuinely need multiple parts, are preserved.
+    """
+    merged: list[_Segment] = []
+    for seg in segments:
+        prev = merged[-1] if merged else None
+        if (
+            prev is not None
+            and prev.start + prev.units == seg.start
+            and _is_pure_tie_content(prev.content)
+            and _is_pure_tie_content(seg.content)
+            and _tie_signature(prev.content) == _tie_signature(seg.content)
+        ):
+            total = prev.units + seg.units
+            parts = _split_dotted(total, max_units)
+            same_measure = (
+                prev.start // measure_units
+                == (prev.start + total - 1) // measure_units
+            )
+            if same_measure and len(parts) == 1:
+                prev.units = total
+                prev.base, prev.dots = parts[0]
+                continue
+        merged.append(seg)
+    return merged
 
 
 def _enforce_unique_strings(

@@ -6,7 +6,11 @@ harmonic melody and pure silence) and feed the results through the
 converter + deterministic validator.
 """
 
+import math
 import re
+import statistics
+import struct
+import wave
 from pathlib import Path
 
 import pretty_midi
@@ -16,6 +20,7 @@ from conftest import write_melody_wav, write_wav
 from app.services.alphatex_validator import validate_alphatex
 from app.services.transcriber import (
     _debug_midi_filename,
+    _extract_beat_times,
     _save_debug_midi,
     convert_midi_to_validated_alphatex,
     sanitize_title,
@@ -233,3 +238,212 @@ def test_delayed_sustain_overtone_env_ratio_wires_through(
         pm, instrument="guitar", use_tuttut=False
     )
     assert any("delayed sustain" in w for w in result.warnings)
+
+
+# --- Step 3.6: audio beat tracking (fast) -------------------------------------
+
+
+def test_use_audio_beat_tracking_env_parsing(monkeypatch: pytest.MonkeyPatch) -> None:
+    from app.config import get_use_audio_beat_tracking
+
+    monkeypatch.delenv("USE_AUDIO_BEAT_TRACKING", raising=False)
+    assert get_use_audio_beat_tracking() is True  # default on
+    for off in ("false", "0", "no", "off", "FALSE", "OFF"):
+        monkeypatch.setenv("USE_AUDIO_BEAT_TRACKING", off)
+        assert get_use_audio_beat_tracking() is False
+    monkeypatch.setenv("USE_AUDIO_BEAT_TRACKING", "true")
+    assert get_use_audio_beat_tracking() is True
+
+
+def test_extract_beat_times_returns_none_for_short_audio(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("USE_AUDIO_BEAT_TRACKING", raising=False)
+    wav = write_wav(tmp_path / "short.wav", duration_s=1.0, frequencies=(440.0,))
+    assert _extract_beat_times(wav) is None
+
+
+def test_extract_beat_times_silence_yields_no_beats(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("USE_AUDIO_BEAT_TRACKING", raising=False)
+    wav = write_wav(tmp_path / "silence.wav", duration_s=4.0, frequencies=())
+    assert _extract_beat_times(wav) is None
+
+
+def _write_click_track_wav(
+    path: Path,
+    *,
+    duration_s: float = 6.0,
+    period_s: float = 0.5,
+    sample_rate: int = 22050,
+) -> Path:
+    """A metronome-like click track (short 880 Hz bursts) for beat tracking."""
+    n_frames = int(duration_s * sample_rate)
+    frames = bytearray(n_frames * 2)
+    burst = int(0.06 * sample_rate)
+    for k in range(int(duration_s / period_s) + 1):
+        start = int(round(k * period_s * sample_rate))
+        for i in range(burst):
+            idx = start + i
+            if idx >= n_frames:
+                break
+            value = int(0.8 * math.sin(2.0 * math.pi * 880.0 * i / sample_rate) * 32767)
+            frames[2 * idx : 2 * idx + 2] = struct.pack("<h", value)
+    with wave.open(str(path), "wb") as wav:
+        wav.setnchannels(1)
+        wav.setsampwidth(2)
+        wav.setframerate(sample_rate)
+        wav.writeframes(bytes(frames))
+    return path
+
+
+def test_extract_beat_times_locks_onto_click_track(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Real librosa run: a 120 BPM click track (bursts every 0.5 s) must
+    # yield a sanitized, strictly increasing beat grid at that pulse.
+    monkeypatch.delenv("USE_AUDIO_BEAT_TRACKING", raising=False)
+    wav = _write_click_track_wav(tmp_path / "clicks.wav", duration_s=6.0, period_s=0.5)
+    beats = _extract_beat_times(wav)
+    assert beats is not None
+    assert len(beats) >= 4
+    assert all(0.0 <= b <= 6.0 for b in beats)
+    periods = [b - a for a, b in zip(beats, beats[1:])]
+    assert statistics.median(periods) == pytest.approx(0.5, abs=0.1)
+
+
+def test_extract_beat_times_uses_librosa_onset_strength_pipeline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Wiring check with librosa monkeypatched: 22050 Hz sample rate, hop
+    # length 512 for both onset_strength and beat_track, and the returned
+    # beat frames converted to seconds and sanitized.
+    import librosa
+    import numpy as np
+
+    monkeypatch.delenv("USE_AUDIO_BEAT_TRACKING", raising=False)
+    seen: dict = {}
+
+    def fake_load(path, sr=None, mono=None):
+        seen["load_sr"] = sr
+        return np.zeros(22050 * 4, dtype=np.float32), sr
+
+    def fake_onset_strength(*, y=None, sr=None, hop_length=None):
+        seen["onset_hop"] = hop_length
+        return np.zeros(64, dtype=np.float32)
+
+    def fake_beat_track(*, onset_envelope=None, sr=None, hop_length=None):
+        seen["beat_hop"] = hop_length
+        return 60.0, [0, 43, 86, 129, 172]
+
+    monkeypatch.setattr(librosa, "load", fake_load)
+    monkeypatch.setattr(librosa.onset, "onset_strength", fake_onset_strength)
+    monkeypatch.setattr(librosa.beat, "beat_track", fake_beat_track)
+    beats = _extract_beat_times(tmp_path / "missing.wav")  # load is faked
+    assert seen == {"load_sr": 22050, "onset_hop": 512, "beat_hop": 512}
+    assert beats is not None
+    assert len(beats) == 5
+    assert beats[1] == pytest.approx(43 * 512 / 22050)
+
+
+def test_extract_beat_times_env_disable_never_touches_librosa(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import librosa
+
+    monkeypatch.setenv("USE_AUDIO_BEAT_TRACKING", "false")
+    called = {"load": False}
+
+    def fake_load(*args, **kwargs):
+        called["load"] = True
+        raise RuntimeError("librosa.load must not run when beat tracking is off")
+
+    monkeypatch.setattr(librosa, "load", fake_load)
+    assert _extract_beat_times(tmp_path / "x.wav") is None
+    assert not called["load"]
+
+
+def _four_note_midi() -> pretty_midi.PrettyMIDI:
+    """A 4-note melody (one note per second) for the wiring spy tests."""
+    pm = pretty_midi.PrettyMIDI(initial_tempo=60, resolution=480)
+    inst = pretty_midi.Instrument(program=1)
+    for i, pitch in enumerate((60, 62, 64, 65)):
+        inst.notes.append(
+            pretty_midi.Note(velocity=100, pitch=pitch, start=float(i), end=i + 0.9)
+        )
+    pm.instruments.append(inst)
+    return pm
+
+
+def _stub_basic_pitch(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Stub the ONNX model + predict so transcribe_wav runs without audio ML."""
+    import basic_pitch.inference as basic_pitch_inference
+
+    monkeypatch.setattr("app.services.transcriber._get_model", lambda: object())
+    monkeypatch.setattr(
+        basic_pitch_inference, "predict", lambda **kwargs: (None, _four_note_midi(), None)
+    )
+
+
+def test_transcribe_wav_forwards_extracted_beat_times(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sine_wav: Path
+) -> None:
+    # Wiring spy: the beats extracted from the WAV must reach
+    # convert_midi_to_validated_alphatex as beat_times (and the extracted
+    # grid produces a valid, beat-synchronous score).
+    import app.services.transcriber as transcriber_mod
+
+    _stub_basic_pitch(monkeypatch)
+    fake_beats = [0.0, 1.0, 2.0, 3.0, 4.0]
+    monkeypatch.setattr(
+        transcriber_mod, "_extract_beat_times", lambda wav: list(fake_beats)
+    )
+    captured: dict = {}
+    real_convert = transcriber_mod.convert_midi_to_validated_alphatex
+
+    def spy(*args, **kwargs):
+        captured.update(kwargs)
+        return real_convert(*args, **kwargs)
+
+    monkeypatch.setattr(transcriber_mod, "convert_midi_to_validated_alphatex", spy)
+    result = transcribe_wav(sine_wav, instrument="piano", title="Beats")
+    assert captured.get("beat_times") == fake_beats
+    # Extraction succeeded, so no fixed-grid fallback warning is appended.
+    assert not any("no usable beat grid" in w for w in result.warnings)
+    assert any("beat-synchronous" in w for w in result.warnings)
+    assert validate_alphatex(result.alphatex).valid
+
+
+def test_transcribe_wav_warns_when_beat_tracking_finds_no_grid(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sine_wav: Path
+) -> None:
+    import app.services.transcriber as transcriber_mod
+
+    _stub_basic_pitch(monkeypatch)
+    monkeypatch.setattr(transcriber_mod, "_extract_beat_times", lambda wav: None)
+    monkeypatch.delenv("USE_AUDIO_BEAT_TRACKING", raising=False)
+    captured: dict = {}
+    real_convert = transcriber_mod.convert_midi_to_validated_alphatex
+
+    def spy(*args, **kwargs):
+        captured.update(kwargs)
+        return real_convert(*args, **kwargs)
+
+    monkeypatch.setattr(transcriber_mod, "convert_midi_to_validated_alphatex", spy)
+    result = transcribe_wav(sine_wav, instrument="piano")
+    # beat_times=None was forwarded and the fallback warning was appended.
+    assert captured.get("beat_times") is None
+    assert any("no usable beat grid" in w for w in result.warnings)
+
+
+def test_transcribe_wav_env_disable_skips_beat_tracking_and_warning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sine_wav: Path
+) -> None:
+    # With USE_AUDIO_BEAT_TRACKING=false the extraction returns None without
+    # touching librosa, and no fallback warning is reported (the user turned
+    # the feature off on purpose).
+    _stub_basic_pitch(monkeypatch)
+    monkeypatch.setenv("USE_AUDIO_BEAT_TRACKING", "false")
+    result = transcribe_wav(sine_wav, instrument="piano")
+    assert not any("no usable beat grid" in w for w in result.warnings)

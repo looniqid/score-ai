@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import re
 from pathlib import Path
-from typing import Optional
+from typing import Optional, Sequence
 
 import pretty_midi
 
@@ -34,9 +34,14 @@ from app.config import (
     get_overtone_velocity_ratio,
     get_save_debug_midi_dir,
     get_same_pitch_merge_gap_ms,
+    get_use_audio_beat_tracking,
 )
 from app.services.alphatex_validator import validate_alphatex
-from app.services.midi_to_alphatex import ConversionResult, convert_midi_to_alphatex
+from app.services.midi_to_alphatex import (
+    ConversionResult,
+    _sanitize_beat_times,
+    convert_midi_to_alphatex,
+)
 
 
 class TranscriptionError(Exception):
@@ -122,6 +127,56 @@ def _save_debug_midi(
         )
 
 
+# --- Step 3.6: audio beat tracking (dynamic quantization grid) -----------------
+
+_BEAT_TRACK_SR = 22050
+_BEAT_TRACK_HOP = 512
+_MIN_BEAT_TRACK_AUDIO_S = 3.0
+
+
+def _extract_beat_times(wav_path: Path | str) -> list[float] | None:
+    """Extract beat times (seconds) from the audio via lazy librosa.
+
+    Runs ``librosa.onset.onset_strength`` + ``librosa.beat.beat_track`` on
+    the audio resampled to 22050 Hz mono (hop length 512), converts the
+    beat frames to seconds, and sanitizes them (finite, strictly
+    increasing, at least 4 beats spanning roughly 3 s of audio) through
+    ``_sanitize_beat_times``. Gated by the ``USE_AUDIO_BEAT_TRACKING`` env
+    toggle. Never raises: returns ``None`` when disabled, when librosa is
+    unavailable, when the audio is shorter than
+    ``_MIN_BEAT_TRACK_AUDIO_S``, or when no stable beat grid was found, so
+    the caller can quantize on the fixed tempo grid instead.
+
+    The detected tempo itself is deliberately NOT returned: the converter's
+    ``_reconcile_beats`` derives it from the beat intervals and reconciles
+    it with the manual/estimated BPM.
+    """
+    if not get_use_audio_beat_tracking():
+        return None
+    try:
+        import librosa
+        import numpy as np
+
+        y, sr = librosa.load(str(wav_path), sr=_BEAT_TRACK_SR, mono=True)
+        if y is None or y.size < int(_MIN_BEAT_TRACK_AUDIO_S * _BEAT_TRACK_SR):
+            return None
+        onset_envelope = librosa.onset.onset_strength(
+            y=y, sr=sr, hop_length=_BEAT_TRACK_HOP
+        )
+        _tempo, beat_frames = librosa.beat.beat_track(
+            onset_envelope=onset_envelope, sr=sr, hop_length=_BEAT_TRACK_HOP
+        )
+        frames = np.asarray(beat_frames)
+        if frames.size == 0:
+            return None
+        times = librosa.frames_to_time(
+            frames, sr=sr, hop_length=_BEAT_TRACK_HOP
+        )
+        return _sanitize_beat_times(times.tolist())
+    except Exception:
+        return None
+
+
 def transcribe_wav(
     wav_path: Path | str,
     *,
@@ -183,6 +238,10 @@ def transcribe_wav(
     # instead of the heuristic cleanup rules.
     debug_path, debug_error = _save_debug_midi(midi_data, title)
 
+    # Dynamic quantization grid (Step 3.6): real beat times from the audio.
+    # Extraction never raises; a None result falls back to the fixed grid.
+    beat_times = _extract_beat_times(wav_path)
+
     result = convert_midi_to_validated_alphatex(
         midi_data,
         bpm=bpm,
@@ -193,7 +252,16 @@ def transcribe_wav(
         min_note_duration_s=min_note_duration_s,
         use_tuttut=use_tuttut,
         mode=mode,
+        beat_times=beat_times,
     )
+    if beat_times is None and get_use_audio_beat_tracking():
+        # Beat tracking was enabled but produced no usable grid (short or
+        # silent audio, no stable pulse, or librosa unavailable).
+        result.warnings.append(
+            "Audio beat tracking found no usable beat grid (audio too "
+            "short, silent, or no stable beat); quantized on the fixed "
+            "tempo grid."
+        )
     if debug_path is not None:
         result.warnings.append(
             f"Saved raw unfiltered basic-pitch MIDI to {debug_path} "
@@ -218,6 +286,7 @@ def convert_midi_to_validated_alphatex(
     overtone_filter_enabled: Optional[bool] = None,
     drop_high_out_of_range: Optional[bool] = None,
     max_fret_audio: Optional[int] = None,
+    beat_times: Optional[Sequence[float]] = None,
 ) -> ConversionResult:
     """Convert a PrettyMIDI object (or ``.mid`` path) into validated alphaTex.
 
@@ -248,6 +317,14 @@ def convert_midi_to_validated_alphatex(
             (``drop_high_out_of_range=False``) never drops high-fret notes
             and keeps octave folding. An explicit integer overrides the env
             value.
+        beat_times: Optional audio beat times in seconds, extracted from the
+            WAV by :func:`transcribe_wav` (Step 3.6). When supplied,
+            quantization snaps notes onto that dynamic beat-synchronous
+            grid, reconciled with ``bpm`` at ~0.5x/1x/2x (or folded into the
+            preferred range when ``bpm`` is None); the ``\\tempo`` header
+            keeps the exact manual ``bpm`` whenever it reconciles. The
+            direct ``.mid``/``.midi`` upload path never passes this and
+            keeps the fixed grid.
 
     Raises:
         ValueError: For invalid caller-supplied parameters (mapped to 422).
@@ -301,6 +378,7 @@ def convert_midi_to_validated_alphatex(
             lead_cluster_window_s=get_lead_cluster_window_ms() / 1000.0,
             max_fret_audio=apply_max_fret_audio,
             drop_high_out_of_range=apply_drop_high,
+            beat_times=list(beat_times) if beat_times is not None else None,
         )
     except ValueError:
         # Invalid caller-supplied parameters (bpm, time signature, ...).
