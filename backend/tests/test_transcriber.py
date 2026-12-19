@@ -581,3 +581,120 @@ def test_transcribe_wav_beat_override_off_silences_fallback_warning(
     )
     result = transcribe_wav(sine_wav, instrument="piano", use_audio_beat_tracking=False)
     assert not any("no usable beat grid" in w for w in result.warnings)
+
+
+# --- v2 Step 2: transcription backend + sensitivity preset wiring (fast) -------
+
+
+def _stub_predict_capturing(
+    monkeypatch: pytest.MonkeyPatch, captured: dict
+) -> None:
+    """Stub the ONNX model + a kwargs-capturing predict (no audio ML)."""
+    import basic_pitch.inference as basic_pitch_inference
+
+    monkeypatch.setattr("app.services.transcriber._get_model", lambda: object())
+
+    def fake_predict(**kwargs):
+        captured.update(kwargs)
+        return (None, _four_note_midi(), None)
+
+    monkeypatch.setattr(basic_pitch_inference, "predict", fake_predict)
+
+
+def test_transcribe_wav_forwards_clean_preset_to_predict(
+    monkeypatch: pytest.MonkeyPatch, sine_wav: Path
+) -> None:
+    captured: dict = {}
+    _stub_predict_capturing(monkeypatch, captured)
+    monkeypatch.delenv("BASIC_PITCH_ONSET_THRESHOLD", raising=False)
+    monkeypatch.delenv("BASIC_PITCH_FRAME_THRESHOLD", raising=False)
+    monkeypatch.delenv("BASIC_PITCH_MIN_NOTE_LENGTH_MS", raising=False)
+    result = transcribe_wav(sine_wav, instrument="piano", transcription_preset="clean")
+    assert captured["onset_threshold"] == 0.65
+    assert captured["frame_threshold"] == 0.45
+    assert captured["minimum_note_length"] == 160.0
+    # Non-default preset is surfaced for easy A/B comparison.
+    assert any("preset 'clean'" in w for w in result.warnings)
+
+
+def test_transcribe_wav_forwards_sensitive_preset_to_predict(
+    monkeypatch: pytest.MonkeyPatch, sine_wav: Path
+) -> None:
+    captured: dict = {}
+    _stub_predict_capturing(monkeypatch, captured)
+    result = transcribe_wav(
+        sine_wav, instrument="piano", transcription_preset="sensitive"
+    )
+    assert captured["onset_threshold"] == 0.35
+    assert captured["frame_threshold"] == 0.2
+    assert captured["minimum_note_length"] == 90.0
+    assert any("preset 'sensitive'" in w for w in result.warnings)
+
+
+def test_transcribe_wav_default_uses_env_values_with_no_warning(
+    monkeypatch: pytest.MonkeyPatch, sine_wav: Path
+) -> None:
+    # Default backward compatibility: no backend/preset given -> the env
+    # BASIC_PITCH_* values reach predict() exactly as before, and no
+    # engine/preset warning is appended.
+    captured: dict = {}
+    _stub_predict_capturing(monkeypatch, captured)
+    monkeypatch.setenv("BASIC_PITCH_ONSET_THRESHOLD", "0.42")
+    monkeypatch.setenv("BASIC_PITCH_FRAME_THRESHOLD", "0.31")
+    monkeypatch.setenv("BASIC_PITCH_MIN_NOTE_LENGTH_MS", "111.0")
+    monkeypatch.delenv("TRANSCRIPTION_BACKEND", raising=False)
+    monkeypatch.delenv("TRANSCRIPTION_PRESET", raising=False)
+    result = transcribe_wav(sine_wav, instrument="piano")
+    assert captured["onset_threshold"] == 0.42
+    assert captured["frame_threshold"] == 0.31
+    assert captured["minimum_note_length"] == 111.0
+    assert not any("Transcribed with backend" in w for w in result.warnings)
+
+
+def test_transcribe_wav_explicit_balanced_and_default_backend_are_noops(
+    monkeypatch: pytest.MonkeyPatch, sine_wav: Path
+) -> None:
+    # Explicit "balanced" + "basic_pitch" (the defaults) behave exactly like
+    # omitting both: env values win, no non-default warning.
+    captured: dict = {}
+    _stub_predict_capturing(monkeypatch, captured)
+    monkeypatch.setenv("BASIC_PITCH_ONSET_THRESHOLD", "0.42")
+    monkeypatch.delenv("TRANSCRIPTION_BACKEND", raising=False)
+    monkeypatch.delenv("TRANSCRIPTION_PRESET", raising=False)
+    result = transcribe_wav(
+        sine_wav,
+        instrument="piano",
+        transcription_backend="basic_pitch",
+        transcription_preset="balanced",
+    )
+    assert captured["onset_threshold"] == 0.42
+    assert not any("Transcribed with backend" in w for w in result.warnings)
+
+
+def test_transcribe_wav_env_default_preset_counts_as_default(
+    monkeypatch: pytest.MonkeyPatch, sine_wav: Path
+) -> None:
+    # A server env default of TRANSCRIPTION_PRESET=clean resolves clean as
+    # "the default" -> no non-default warning, clean params forwarded.
+    captured: dict = {}
+    _stub_predict_capturing(monkeypatch, captured)
+    monkeypatch.setenv("TRANSCRIPTION_PRESET", "clean")
+    result = transcribe_wav(sine_wav, instrument="piano")
+    assert captured["onset_threshold"] == 0.65
+    assert not any("Transcribed with backend" in w for w in result.warnings)
+
+
+def test_transcribe_wav_unknown_preset_raises_value_error(
+    monkeypatch: pytest.MonkeyPatch, sine_wav: Path
+) -> None:
+    _stub_basic_pitch(monkeypatch)
+    with pytest.raises(ValueError, match="turbo"):
+        transcribe_wav(sine_wav, instrument="piano", transcription_preset="turbo")
+
+
+def test_transcribe_wav_unknown_backend_raises_value_error(
+    monkeypatch: pytest.MonkeyPatch, sine_wav: Path
+) -> None:
+    _stub_basic_pitch(monkeypatch)
+    with pytest.raises(ValueError, match="neural_db"):
+        transcribe_wav(sine_wav, instrument="piano", transcription_backend="neural_db")

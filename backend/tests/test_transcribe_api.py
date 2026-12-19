@@ -406,6 +406,8 @@ _OPTIONS_ENV_VARS = (
     "OVERTONE_FILTER_ENABLED",
     "DROP_HIGH_OUT_OF_RANGE_NOTES",
     "MAX_GUITAR_FRET_AUDIO",
+    "TRANSCRIPTION_BACKEND",
+    "TRANSCRIPTION_PRESET",
 )
 
 
@@ -414,16 +416,28 @@ def test_transcribe_options_reflects_env(monkeypatch) -> None:
     monkeypatch.setenv("OVERTONE_FILTER_ENABLED", "false")
     monkeypatch.setenv("DROP_HIGH_OUT_OF_RANGE_NOTES", "false")
     monkeypatch.setenv("MAX_GUITAR_FRET_AUDIO", "12")
+    monkeypatch.setenv("TRANSCRIPTION_BACKEND", "basic_pitch")
+    monkeypatch.setenv("TRANSCRIPTION_PRESET", "clean")
     response = client.get("/api/transcribe-options")
     assert response.status_code == 200
-    assert response.json() == {
-        "use_audio_beat_tracking": False,
-        "overtone_filter_enabled": False,
-        "drop_high_out_of_range_notes": False,
-        "max_guitar_fret_audio": 12,
-        "guitar_fret_min": 0,
-        "guitar_fret_max": 22,
-    }
+    data = response.json()
+    assert data["use_audio_beat_tracking"] is False
+    assert data["overtone_filter_enabled"] is False
+    assert data["drop_high_out_of_range_notes"] is False
+    assert data["max_guitar_fret_audio"] == 12
+    assert data["guitar_fret_min"] == 0
+    assert data["guitar_fret_max"] == 22
+    assert data["transcription_backend"] == "basic_pitch"
+    assert data["transcription_preset"] == "clean"
+    # Live registry contents (dynamic, no hardcoded drift).
+    assert [b["id"] for b in data["transcription_backends"]] == ["basic_pitch"]
+    assert data["transcription_backends"][0]["available"] is True
+    assert data["transcription_backends"][0]["unavailable_reason"] is None
+    assert [p["id"] for p in data["transcription_presets"]] == [
+        "balanced",
+        "clean",
+        "sensitive",
+    ]
 
 
 def test_transcribe_options_defaults_when_env_unset(monkeypatch) -> None:
@@ -438,6 +452,14 @@ def test_transcribe_options_defaults_when_env_unset(monkeypatch) -> None:
     assert data["max_guitar_fret_audio"] == 22
     assert data["guitar_fret_min"] == 0
     assert data["guitar_fret_max"] == 22
+    assert data["transcription_backend"] == "basic_pitch"
+    assert data["transcription_preset"] == "balanced"
+    assert [b["id"] for b in data["transcription_backends"]] == ["basic_pitch"]
+    assert [p["id"] for p in data["transcription_presets"]] == [
+        "balanced",
+        "clean",
+        "sensitive",
+    ]
 
 
 def _fake_conversion_result() -> ConversionResult:
@@ -507,6 +529,8 @@ def test_advanced_options_omitted_fields_are_none(
     assert captured["overtone_filter_enabled"] is None
     assert captured["drop_high_out_of_range_notes"] is None
     assert captured["max_guitar_fret_audio"] is None
+    assert captured["transcription_backend"] is None
+    assert captured["transcription_preset"] is None
 
 
 def test_advanced_options_empty_fields_are_none(
@@ -523,6 +547,8 @@ def test_advanced_options_empty_fields_are_none(
             "overtone_filter_enabled": "   ",
             "drop_high_out_of_range_notes": "",
             "max_guitar_fret_audio": " ",
+            "transcription_backend": "  ",
+            "transcription_preset": "",
         },
     )
     assert response.status_code == 200, response.text
@@ -530,6 +556,8 @@ def test_advanced_options_empty_fields_are_none(
     assert captured["overtone_filter_enabled"] is None
     assert captured["drop_high_out_of_range_notes"] is None
     assert captured["max_guitar_fret_audio"] is None
+    assert captured["transcription_backend"] is None
+    assert captured["transcription_preset"] is None
 
 
 def test_rejects_invalid_use_audio_beat_tracking() -> None:
@@ -627,6 +655,8 @@ def test_midi_upload_ignores_advanced_options_with_warning(
                 "overtone_filter_enabled": "true",
                 "drop_high_out_of_range_notes": "false",
                 "max_guitar_fret_audio": "12",
+                "transcription_backend": "basic_pitch",
+                "transcription_preset": "clean",
             },
         )
     assert response.status_code == 200, response.text
@@ -656,3 +686,146 @@ def test_midi_upload_without_overrides_appends_no_ignore_warning(
     data = response.json()
     assert not any("Advanced transcription options" in w for w in data["warnings"])
     assert list(tmp_path.glob("score_ai_*")) == []
+
+
+# --- v2 Step 2: transcription backend + preset API wiring ----------------------
+
+
+def test_rejects_unknown_transcription_backend() -> None:
+    response = client.post(
+        "/api/transcribe",
+        files={"file": ("a.wav", b"xx", "audio/wav")},
+        data={"transcription_backend": "neural_db"},
+    )
+    assert response.status_code == 422
+    assert response.json()["detail"]["code"] == "invalid_transcription_backend"
+    assert "neural_db" in response.json()["detail"]["message"]
+
+
+def test_rejects_unknown_transcription_preset() -> None:
+    response = client.post(
+        "/api/transcribe",
+        files={"file": ("a.wav", b"xx", "audio/wav")},
+        data={"transcription_preset": "turbo"},
+    )
+    assert response.status_code == 422
+    assert response.json()["detail"]["code"] == "invalid_transcription_preset"
+    assert "turbo" in response.json()["detail"]["message"]
+
+
+def test_rejects_unavailable_transcription_backend(monkeypatch) -> None:
+    from app.services.transcription_backends import BasicPitchOnnxBackend
+
+    monkeypatch.setattr(
+        BasicPitchOnnxBackend,
+        "availability",
+        lambda self: (False, "model missing in this test"),
+    )
+    response = client.post(
+        "/api/transcribe",
+        files={"file": ("a.wav", b"xx", "audio/wav")},
+        data={"transcription_backend": "basic_pitch"},
+    )
+    assert response.status_code == 422
+    detail = response.json()["detail"]
+    assert detail["code"] == "transcription_backend_unavailable"
+    assert "model missing in this test" in detail["message"]
+
+
+def test_rejects_unknown_server_default_backend(monkeypatch) -> None:
+    # A misconfigured TRANSCRIPTION_BACKEND env fails loudly on every
+    # request (even without a request-level override) instead of silently
+    # falling back.
+    monkeypatch.setenv("TRANSCRIPTION_BACKEND", "ghost_engine")
+    response = client.post(
+        "/api/transcribe",
+        files={"file": ("a.wav", b"xx", "audio/wav")},
+    )
+    assert response.status_code == 422
+    assert response.json()["detail"]["code"] == "invalid_transcription_backend"
+
+
+def test_rejects_unknown_server_default_preset(monkeypatch) -> None:
+    monkeypatch.setenv("TRANSCRIPTION_PRESET", "ghost_preset")
+    response = client.post(
+        "/api/transcribe",
+        files={"file": ("a.wav", b"xx", "audio/wav")},
+    )
+    assert response.status_code == 422
+    assert response.json()["detail"]["code"] == "invalid_transcription_preset"
+
+
+def test_transcription_backend_and_preset_forwarded_on_audio_path(
+    tmp_path: Path, monkeypatch
+) -> None:
+    captured: dict = {}
+    _stub_audio_pipeline(monkeypatch, captured)
+    response = client.post(
+        "/api/transcribe",
+        files={"file": ("song.wav", b"xx", "audio/wav")},
+        data={
+            "transcription_backend": "basic_pitch",
+            "transcription_preset": "clean",
+        },
+    )
+    assert response.status_code == 200, response.text
+    assert captured["transcription_backend"] == "basic_pitch"
+    assert captured["transcription_preset"] == "clean"
+
+
+def test_explicit_default_backend_and_preset_forwarded_on_audio_path(
+    tmp_path: Path, monkeypatch
+) -> None:
+    # Explicitly sending the default ids is allowed (validated like any
+    # other value and forwarded; behavior identical to omitting them).
+    captured: dict = {}
+    _stub_audio_pipeline(monkeypatch, captured)
+    response = client.post(
+        "/api/transcribe",
+        files={"file": ("song.wav", b"xx", "audio/wav")},
+        data={
+            "transcription_backend": "basic_pitch",
+            "transcription_preset": "balanced",
+        },
+    )
+    assert response.status_code == 200, response.text
+    assert captured["transcription_backend"] == "basic_pitch"
+    assert captured["transcription_preset"] == "balanced"
+
+
+def test_transcribe_options_safe_with_typoed_env_defaults(monkeypatch) -> None:
+    # A typo'd server default must NOT crash the options endpoint: the raw
+    # default is echoed honestly and the registry listing stays intact
+    # (POST /api/transcribe is the one that fails loudly with 422).
+    monkeypatch.setenv("TRANSCRIPTION_BACKEND", "ghost_engine")
+    monkeypatch.setenv("TRANSCRIPTION_PRESET", "ghost_preset")
+    response = client.get("/api/transcribe-options")
+    assert response.status_code == 200
+    data = response.json()
+    assert data["transcription_backend"] == "ghost_engine"
+    assert data["transcription_preset"] == "ghost_preset"
+    assert [b["id"] for b in data["transcription_backends"]] == ["basic_pitch"]
+    assert [p["id"] for p in data["transcription_presets"]] == [
+        "balanced",
+        "clean",
+        "sensitive",
+    ]
+
+
+def test_transcribe_options_reports_unavailable_backend_honestly(
+    monkeypatch,
+) -> None:
+    # The endpoint must report available=false with the reason even though
+    # the frontend UI hides unavailable engines from the selector.
+    from app.services.transcription_backends import BasicPitchOnnxBackend
+
+    monkeypatch.setattr(
+        BasicPitchOnnxBackend,
+        "availability",
+        lambda self: (False, "model missing in this test"),
+    )
+    data = client.get("/api/transcribe-options").json()
+    entry = data["transcription_backends"][0]
+    assert entry["id"] == "basic_pitch"
+    assert entry["available"] is False
+    assert entry["unavailable_reason"] == "model missing in this test"

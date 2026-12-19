@@ -32,7 +32,7 @@ export interface TranscribeParams {
   advanced?: TranscribeAdvancedOptions;
 }
 
-// --- v2 Step 1: advanced transcription options (audio path only) -------------
+// --- v2 Step 1/2: advanced transcription options (audio path only) -------------
 
 export interface TranscribeAdvancedOptions {
   /** Override the server's USE_AUDIO_BEAT_TRACKING default. */
@@ -43,6 +43,24 @@ export interface TranscribeAdvancedOptions {
   drop_high_out_of_range_notes?: boolean;
   /** Audio-path max fret (0-22); overrides MAX_GUITAR_FRET_AUDIO. */
   max_guitar_fret_audio?: number;
+  /** Transcription backend id (e.g. "basic_pitch"); omitted = server default. */
+  transcription_backend?: string;
+  /** Sensitivity preset id (balanced/clean/sensitive); omitted = server default. */
+  transcription_preset?: string;
+}
+
+export interface TranscribeBackendInfo {
+  id: string;
+  label: string;
+  description: string;
+  available: boolean;
+  unavailable_reason?: string | null;
+}
+
+export interface TranscribePresetInfo {
+  id: string;
+  label: string;
+  description: string;
 }
 
 export interface TranscribeOptionsResponse {
@@ -52,6 +70,10 @@ export interface TranscribeOptionsResponse {
   max_guitar_fret_audio: number;
   guitar_fret_min: number;
   guitar_fret_max: number;
+  transcription_backend: string;
+  transcription_preset: string;
+  transcription_backends: TranscribeBackendInfo[];
+  transcription_presets: TranscribePresetInfo[];
 }
 
 export interface TranscribeResponse {
@@ -206,6 +228,18 @@ export async function transcribeAudio(
     formData.append(
       'max_guitar_fret_audio',
       String(params.advanced.max_guitar_fret_audio),
+    );
+  }
+  if (params.advanced?.transcription_backend?.trim()) {
+    formData.append(
+      'transcription_backend',
+      params.advanced.transcription_backend.trim(),
+    );
+  }
+  if (params.advanced?.transcription_preset?.trim()) {
+    formData.append(
+      'transcription_preset',
+      params.advanced.transcription_preset.trim(),
     );
   }
 

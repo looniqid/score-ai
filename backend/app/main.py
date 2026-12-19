@@ -14,6 +14,8 @@ from app.config import (
     GUITAR_FRET_MAX,
     GUITAR_FRET_MIN,
     get_cors_origins,
+    get_default_transcription_backend,
+    get_default_transcription_preset,
     get_drop_high_out_of_range_notes,
     get_max_audio_duration_s,
     get_max_guitar_fret_audio,
@@ -26,8 +28,10 @@ from app.config import (
 from app.schemas import (
     HealthResponse,
     MockScoreResponse,
+    TranscribeBackendInfo,
     TranscribeErrorDetail,
     TranscribeOptionsResponse,
+    TranscribePresetInfo,
     TranscribeResponse,
     TranscriptionAdvancedOptions,
 )
@@ -48,6 +52,12 @@ from app.services.transcriber import (
     TranscriptionError,
     convert_midi_to_validated_alphatex,
     transcribe_wav,
+)
+from app.services.transcription_backends import (
+    get_backend,
+    get_preset,
+    list_backends,
+    list_presets,
 )
 from app.utils.temp_files import temp_workspace
 
@@ -166,9 +176,63 @@ def _parse_optional_fret(raw: Optional[str]) -> Optional[int]:
     return value
 
 
+def _validate_transcription_backend(raw: Optional[str]) -> str:
+    """Resolve + validate the transcription backend (unknown/unavailable -> 422).
+
+    Resolves the request override against the ``TRANSCRIPTION_BACKEND``
+    server default, so a misconfigured environment also fails loudly with
+    a clear message instead of silently falling back.
+    """
+    cleaned = _clean_optional_form(raw)
+    resolved = cleaned if cleaned is not None else get_default_transcription_backend()
+    try:
+        backend = get_backend(resolved)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=422,
+            detail=_error("invalid_transcription_backend", str(exc)),
+        )
+    available, reason = backend.availability()
+    if not available:
+        raise HTTPException(
+            status_code=422,
+            detail=_error(
+                "transcription_backend_unavailable",
+                f"transcription backend '{resolved}' is unavailable: {reason}",
+            ),
+        )
+    return resolved
+
+
+def _validate_transcription_preset(raw: Optional[str]) -> str:
+    """Resolve + validate the sensitivity preset against the registry (unknown -> 422)."""
+    cleaned = _clean_optional_form(raw)
+    resolved = cleaned if cleaned is not None else get_default_transcription_preset()
+    try:
+        get_preset(resolved)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=422,
+            detail=_error("invalid_transcription_preset", str(exc)),
+        )
+    return resolved
+
+
 @app.get("/api/transcribe-options", response_model=TranscribeOptionsResponse)
 def get_transcribe_options() -> TranscribeOptionsResponse:
     """Return the live server defaults for the advanced transcription options."""
+    backend_infos: list[TranscribeBackendInfo] = []
+    for backend in list_backends():
+        available, reason = backend.availability()
+        backend_infos.append(
+            TranscribeBackendInfo(
+                id=backend.id,
+                label=backend.label,
+                description=backend.description,
+                available=available,
+                unavailable_reason=reason,
+            )
+        )
     return TranscribeOptionsResponse(
         use_audio_beat_tracking=get_use_audio_beat_tracking(),
         overtone_filter_enabled=get_overtone_filter_enabled(),
@@ -176,6 +240,13 @@ def get_transcribe_options() -> TranscribeOptionsResponse:
         max_guitar_fret_audio=get_max_guitar_fret_audio(),
         guitar_fret_min=GUITAR_FRET_MIN,
         guitar_fret_max=GUITAR_FRET_MAX,
+        transcription_backend=get_default_transcription_backend(),
+        transcription_preset=get_default_transcription_preset(),
+        transcription_backends=backend_infos,
+        transcription_presets=[
+            TranscribePresetInfo(id=p.id, label=p.label, description=p.description)
+            for p in list_presets()
+        ],
     )
 
 
@@ -256,6 +327,8 @@ def _run_transcription_pipeline(
                         advanced.drop_high_out_of_range_notes,
                     ),
                     ("max_guitar_fret_audio", advanced.max_guitar_fret_audio),
+                    ("transcription_backend", advanced.transcription_backend),
+                    ("transcription_preset", advanced.transcription_preset),
                 )
                 if value is not None
             ]
@@ -291,6 +364,8 @@ def _run_transcription_pipeline(
             overtone_filter_enabled=advanced.overtone_filter_enabled,
             drop_high_out_of_range_notes=advanced.drop_high_out_of_range_notes,
             max_guitar_fret_audio=advanced.max_guitar_fret_audio,
+            transcription_backend=advanced.transcription_backend,
+            transcription_preset=advanced.transcription_preset,
         )
 
 
@@ -307,6 +382,8 @@ async def transcribe(
     overtone_filter_enabled: Optional[str] = Form(None),
     drop_high_out_of_range_notes: Optional[str] = Form(None),
     max_guitar_fret_audio: Optional[str] = Form(None),
+    transcription_backend: Optional[str] = Form(None),
+    transcription_preset: Optional[str] = Form(None),
 ) -> TranscribeResponse:
     """Transcribe an uploaded audio/MIDI file or a URL into validated alphaTex."""
     has_file = file is not None
@@ -358,7 +435,16 @@ async def transcribe(
             code="invalid_drop_high_out_of_range_notes",
         ),
         max_guitar_fret_audio=_parse_optional_fret(max_guitar_fret_audio),
+        transcription_backend=_clean_optional_form(transcription_backend),
+        transcription_preset=_clean_optional_form(transcription_preset),
     )
+    # Resolve + validate the backend and preset against the registry (the
+    # resolved server default is validated too, so a misconfigured env
+    # fails loudly). The raw (None-able) values stay in `advanced` so the
+    # MIDI fast path can report them as ignored overrides; transcribe_wav
+    # resolves them again against the same defaults.
+    _validate_transcription_backend(transcription_backend)
+    _validate_transcription_preset(transcription_preset)
 
     upload_bytes = b""
     upload_filename = ""

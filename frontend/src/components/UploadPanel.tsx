@@ -8,10 +8,12 @@ import {
 } from 'react';
 import type {
   TranscribeAdvancedOptions,
+  TranscribeBackendInfo,
   TranscribeInstrument,
   TranscribeMode,
   TranscribeOptionsResponse,
   TranscribeParams,
+  TranscribePresetInfo,
   TranscribeQuantize,
 } from '../services/api';
 
@@ -36,6 +38,21 @@ type TriStateOption = '' | 'on' | 'off';
 // /api/transcribe-options fetch in App is non-fatal).
 const FALLBACK_FRET_MIN = 0;
 const FALLBACK_FRET_MAX = 22;
+// Fallback engine/preset lists matching the backend registry defaults,
+// used while the live options are loading (or when the fetch failed).
+const FALLBACK_BACKENDS: TranscribeBackendInfo[] = [
+  {
+    id: 'basic_pitch',
+    label: 'basic-pitch (ONNX, CPU)',
+    description: '',
+    available: true,
+  },
+];
+const FALLBACK_PRESETS: TranscribePresetInfo[] = [
+  { id: 'balanced', label: 'Balanced', description: '' },
+  { id: 'clean', label: 'Clean', description: '' },
+  { id: 'sensitive', label: 'Sensitive', description: '' },
+];
 
 const TIME_SIGNATURES: TimeSignatureOption[] = ['4/4', '3/4', '6/8'];
 
@@ -93,6 +110,9 @@ export function UploadPanel({
   const [overtoneFilter, setOvertoneFilter] = useState<TriStateOption>('');
   const [dropHighNotes, setDropHighNotes] = useState<TriStateOption>('');
   const [fretInput, setFretInput] = useState('');
+  // '' = Server default engine / preset (resolved by the backend).
+  const [engine, setEngine] = useState('');
+  const [preset, setPreset] = useState('');
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -151,8 +171,16 @@ export function UploadPanel({
     beatTracking !== '' ||
     overtoneFilter !== '' ||
     dropHighNotes !== '' ||
-    fretNumber !== null;
+    fretNumber !== null ||
+    engine !== '' ||
+    preset !== '';
   const advancedControlsDisabled = transcribing || midiSelected;
+  // Engine/preset choices come live from GET /api/transcribe-options;
+  // only available backends are selectable (unavailable ones are hidden).
+  const backendChoices = (
+    transcribeOptions?.transcription_backends ?? FALLBACK_BACKENDS
+  ).filter((backend) => backend.available);
+  const presetChoices = transcribeOptions?.transcription_presets ?? FALLBACK_PRESETS;
 
   const canSubmit =
     !transcribing &&
@@ -215,6 +243,8 @@ export function UploadPanel({
             ? { drop_high_out_of_range_notes: dropHighNotes === 'on' }
             : {}),
           ...(fretNumber !== null ? { max_guitar_fret_audio: fretNumber } : {}),
+          ...(engine !== '' ? { transcription_backend: engine } : {}),
+          ...(preset !== '' ? { transcription_preset: preset } : {}),
         }
       : undefined;
     onSubmit({
@@ -500,6 +530,58 @@ export function UploadPanel({
           )}
         </p>
         <div className="mt-3 flex flex-wrap items-end gap-4">
+          <label className="flex flex-col gap-1 text-sm">
+            <span className="font-medium text-slate-700">
+              Transcription Engine
+            </span>
+            <select
+              value={engine}
+              onChange={(event) => setEngine(event.target.value)}
+              disabled={advancedControlsDisabled}
+              className={SELECT_CLASS}
+            >
+              <option value="">
+                Server default (
+                {transcribeOptions?.transcription_backend ?? 'basic_pitch'})
+              </option>
+              {backendChoices.map((backend) => (
+                <option
+                  key={backend.id}
+                  value={backend.id}
+                  title={backend.description || undefined}
+                >
+                  {backend.label}
+                </option>
+              ))}
+            </select>
+          </label>
+
+          <label className="flex flex-col gap-1 text-sm">
+            <span className="font-medium text-slate-700">
+              Sensitivity Preset
+            </span>
+            <select
+              value={preset}
+              onChange={(event) => setPreset(event.target.value)}
+              disabled={advancedControlsDisabled}
+              className={SELECT_CLASS}
+            >
+              <option value="">
+                Server default (
+                {transcribeOptions?.transcription_preset ?? 'balanced'})
+              </option>
+              {presetChoices.map((presetOption) => (
+                <option
+                  key={presetOption.id}
+                  value={presetOption.id}
+                  title={presetOption.description || undefined}
+                >
+                  {presetOption.label}
+                </option>
+              ))}
+            </select>
+          </label>
+
           <label className="flex flex-col gap-1 text-sm">
             <span className="font-medium text-slate-700">Beat Tracking</span>
             <select

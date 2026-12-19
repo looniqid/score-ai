@@ -11,7 +11,7 @@ audio file / URL
   → midi_to_alphatex       (denoising, overtone suppression, beat-synchronous quantization)
   → tuttut 0.0.7           (optional guitar fingering, single-instrument mode)
   → alphaTex plain text    (validated by a deterministic Python validator)
-  → alphaTab frontend      (render, playback, speed control, view toggles)
+  → alphaTab frontend      (render, playback, speed control, view toggles, live alphaTex editing, print & downloads)
 ```
 
 `alphaTex` is the single source of truth: backend output, frontend rendering, and (future) AI arrangement edits all operate on the same plain text.
@@ -22,6 +22,36 @@ audio file / URL
 * **Direct `.mid` / `.midi` upload** — skips ffmpeg and basic-pitch entirely (fast path); the parsed `pretty_midi` data goes straight into the shared converter + validator. None of the audio-only heuristics above alter MIDI uploads: intentional high notes keep octave folding and the full 0–22 fret range, and the fixed tempo grid is used.
 
 Both paths enforce the same duration cap (`MAX_AUDIO_DURATION_S`).
+
+## Workspace features
+
+* **Live alphaTex editor** — a collapsed-by-default source panel under the score. Edit the alphaTex and **Apply** (button or **Ctrl/Cmd+Enter**); a parse failure keeps the last valid score rendered and playable while showing an inline error banner. **Reset to generated** restores the server output, and a new transcription that arrives while you hold unapplied edits never clobbers them (it waits behind a "Load new score / Keep my edits" banner).
+* **Score Title** — rename inline (Enter to apply, Esc to revert). The updated `\title "..."` syncs to the rendered score header, **Print / PDF**, and both download filenames.
+* **Print / PDF** — opens the browser print dialog (choose "Save as PDF" to export).
+* **Download .alphatex** — the applied score as plain text; the filename comes from its `\title`.
+* **Download .mid** — client-side SMF1.0 export of the *applied* score (live alphaTex edits and custom title included) for visual rearranging in MuseScore / TuxGuitar / Guitar Pro. Trade-off: alphaTex encodes no velocities, so exported notes carry alphaTab's default velocities.
+* **Advanced Options** (collapsed) — per-request audio-path overrides: beat tracking, overtone filter, high-note dropping, max fret, transcription engine, and sensitivity preset. Omitted/empty fields always mean "server default"; the controls are disabled for `.mid`/`.midi` uploads.
+
+## Pluggable transcription backends & presets
+
+Transcription engines live behind a small registry (`backend/app/services/transcription_backends.py`): every `TranscriptionBackend` exposes `id` / `label` / `description`, a cheap `availability()` check, and `transcribe_to_midi(wav, params) -> pretty_midi.PrettyMIDI`. The default (and currently only) registered backend is **`basic_pitch`** — the ICASSP 2022 model on ONNX Runtime (CPU, no TensorFlow). A future local CLI or remote GPU backend plugs into the *same* registry by implementing the two methods — an external engine that produces a `.mid` file simply parses it into a `pretty_midi.PrettyMIDI` in one line — without touching `main.py` or the converter.
+
+`basic-pitch` sensitivity presets (request field `transcription_preset`, default `balanced`):
+
+| Preset | `onset_threshold` | `frame_threshold` | `minimum_note_length` |
+| --- | --- | --- | --- |
+| `balanced` | env default (`0.5`) | env default (`0.3`) | env default (`127.7 ms`) |
+| `clean` — fewer ghost notes | `0.65` | `0.45` | `160.0 ms` |
+| `sensitive` — catches soft notes | `0.35` | `0.20` | `90.0 ms` |
+
+`balanced` means "use the `BASIC_PITCH_*` env values" — identical to sending no preset — while `clean`/`sensitive` set absolute values. These thresholds are post-processing on the cached ONNX session's output frames, so all presets share one model with zero reload cost.
+
+## API
+
+* `POST /api/transcribe` — the main endpoint (audio file / URL / `.mid`/`.midi` upload → validated alphaTex). Optional per-request override form fields, all **audio-path only** and all resolving to the server env values when omitted, empty, or whitespace-only:
+  `use_audio_beat_tracking`, `overtone_filter_enabled`, `drop_high_out_of_range_notes` (booleans), `max_guitar_fret_audio` (int 0–22), `transcription_backend`, `transcription_preset`.
+  Malformed or unknown values return structured `422` errors (an unknown/unavailable backend or a misconfigured `TRANSCRIPTION_*` env default fails loudly). `.mid`/`.midi` uploads ignore every override and append a warning naming the ignored fields.
+* `GET /api/transcribe-options` — live server defaults for every option above, plus the registered backends (with availability) and sensitivity presets; the frontend's Advanced Options panel is populated from it.
 
 ## Setup
 
@@ -96,6 +126,8 @@ Loaded by `python-dotenv` from the repo-root `.env` (see `backend/app/config.py`
 | `MAX_GUITAR_FRET_AUDIO` | `22` | Fret ceiling for the audio path (high E open = MIDI 64) |
 | `SAVE_DEBUG_MIDI_DIR` | *(unset = disabled)* | Save basic-pitch's raw unfiltered MIDI to `<dir>/<title>_raw.mid` |
 | `USE_AUDIO_BEAT_TRACKING` | `true` | Quantize the audio path on a real beat grid (librosa `beat_track`) |
+| `TRANSCRIPTION_BACKEND` | `basic_pitch` | Default transcription backend id (must exist in the backend registry; unknown → 422) |
+| `TRANSCRIPTION_PRESET` | `balanced` | Default sensitivity preset (`balanced` / `clean` / `sensitive`) |
 
 ## Verification
 

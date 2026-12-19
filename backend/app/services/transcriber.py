@@ -16,11 +16,10 @@ from typing import Optional, Sequence
 import pretty_midi
 
 from app.config import (
-    get_basic_pitch_frame_threshold,
-    get_basic_pitch_min_note_length_ms,
-    get_basic_pitch_onset_threshold,
     get_bpm_preferred_max,
     get_bpm_preferred_min,
+    get_default_transcription_backend,
+    get_default_transcription_preset,
     get_drop_high_out_of_range_notes,
     get_lead_cluster_window_ms,
     get_max_chord_fret_span,
@@ -41,6 +40,10 @@ from app.services.midi_to_alphatex import (
     ConversionResult,
     _sanitize_beat_times,
     convert_midi_to_alphatex,
+)
+from app.services.transcription_backends import (
+    get_backend,
+    get_preset,
 )
 
 
@@ -202,6 +205,8 @@ def transcribe_wav(
     overtone_filter_enabled: Optional[bool] = None,
     drop_high_out_of_range_notes: Optional[bool] = None,
     max_guitar_fret_audio: Optional[int] = None,
+    transcription_backend: Optional[str] = None,
+    transcription_preset: Optional[str] = None,
 ) -> ConversionResult:
     """Transcribe a mono 22050 Hz WAV into validated alphaTex.
 
@@ -227,6 +232,12 @@ def transcribe_wav(
             default).
         max_guitar_fret_audio: Per-request override of the
             ``MAX_GUITAR_FRET_AUDIO`` env ceiling (``None`` = env default).
+        transcription_backend: Per-request transcription backend id
+            (``None`` = ``TRANSCRIPTION_BACKEND`` env default,
+            ``"basic_pitch"``). Unknown ids raise ``ValueError``.
+        transcription_preset: Per-request sensitivity preset id
+            (``None`` = ``TRANSCRIPTION_PRESET`` env default,
+            ``"balanced"``). Unknown ids raise ``ValueError``.
 
     Returns:
         A ``ConversionResult`` whose alphaTex passed the validator. When
@@ -239,22 +250,33 @@ def transcribe_wav(
         TranscriptionError: For internal transcription/conversion failures.
     """
     title = sanitize_title(title)
-    try:
-        from basic_pitch.inference import predict
-    except Exception as exc:  # pragma: no cover - basic-pitch is a hard requirement
-        raise TranscriptionError(f"basic-pitch is not importable: {exc}") from exc
+
+    # --- backend + sensitivity preset resolution (v2 Step 2) -----------------
+    # Request-level overrides win over the TRANSCRIPTION_BACKEND /
+    # TRANSCRIPTION_PRESET env defaults. Unknown ids raise ValueError
+    # (mapped to 422 by the API layer); main.py pre-validates so this is
+    # defense in depth for direct callers.
+    backend_id = (
+        get_default_transcription_backend()
+        if transcription_backend is None
+        else transcription_backend
+    )
+    preset_id = (
+        get_default_transcription_preset()
+        if transcription_preset is None
+        else transcription_preset
+    )
+    backend = get_backend(backend_id)
+    preset = get_preset(preset_id)
 
     try:
-        model = _get_model()
-        _model_output, midi_data, _note_events = predict(
-            audio_path=str(wav_path),
-            model_or_model_path=model,
-            onset_threshold=get_basic_pitch_onset_threshold(),
-            frame_threshold=get_basic_pitch_frame_threshold(),
-            minimum_note_length=get_basic_pitch_min_note_length_ms(),
-        )
+        midi_data = backend.transcribe_to_midi(wav_path, params=preset.params)
+    except TranscriptionError:
+        raise
     except Exception as exc:
-        raise TranscriptionError(f"ONNX transcription failed: {exc}") from exc
+        raise TranscriptionError(
+            f"transcription backend '{backend_id}' failed: {exc}"
+        ) from exc
 
     # Raw debug export (SAVE_DEBUG_MIDI_DIR): saved before ANY converter
     # filtering so missed notes can be attributed to basic-pitch itself
@@ -302,6 +324,15 @@ def transcribe_wav(
         )
     if debug_error is not None:
         result.warnings.append(debug_error)
+    # Surface the active engine/preset only when it deviates from the
+    # server defaults, so A/B comparisons between runs are easy to spot.
+    if (
+        backend_id != get_default_transcription_backend()
+        or preset_id != get_default_transcription_preset()
+    ):
+        result.warnings.append(
+            f"Transcribed with backend '{backend.label}', preset '{preset_id}'."
+        )
     return result
 
 

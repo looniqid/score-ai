@@ -55,8 +55,26 @@ class TranscriptionAdvancedOptions(BaseModel):
     overtone_filter_enabled: Optional[bool] = None
     drop_high_out_of_range_notes: Optional[bool] = None
     max_guitar_fret_audio: Optional[int] = None
-    # Future slot (per-request transcription backend selection):
-    # transcription_backend: Optional[str] = None
+    transcription_backend: Optional[str] = None
+    transcription_preset: Optional[str] = None
+
+
+class TranscribeBackendInfo(BaseModel):
+    """One registered transcription backend as exposed by /api/transcribe-options."""
+
+    id: str
+    label: str
+    description: str
+    available: bool
+    unavailable_reason: Optional[str] = None
+
+
+class TranscribePresetInfo(BaseModel):
+    """One transcription sensitivity preset as exposed by /api/transcribe-options."""
+
+    id: str
+    label: str
+    description: str
 
 
 class TranscribeOptionsResponse(BaseModel):
@@ -64,7 +82,8 @@ class TranscribeOptionsResponse(BaseModel):
 
     Returns the live server defaults resolved from the config getters (no
     hardcoded drift) plus the hard fret bounds the frontend input and the
-    per-request validation share.
+    per-request validation share, and the dynamically listed transcription
+    backends (with availability) and sensitivity presets.
     """
 
     use_audio_beat_tracking: bool
@@ -73,3 +92,7 @@ class TranscribeOptionsResponse(BaseModel):
     max_guitar_fret_audio: int
     guitar_fret_min: int
     guitar_fret_max: int
+    transcription_backend: str
+    transcription_preset: str
+    transcription_backends: list[TranscribeBackendInfo]
+    transcription_presets: list[TranscribePresetInfo]

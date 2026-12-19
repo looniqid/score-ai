@@ -273,3 +273,28 @@ def get_use_audio_beat_tracking() -> bool:
     """
     raw = os.getenv("USE_AUDIO_BEAT_TRACKING", "true").strip().lower()
     return raw not in ("0", "false", "no", "off")
+
+
+# --- v2 Step 2: pluggable transcription backends ------------------------------
+
+
+def get_default_transcription_backend() -> str:
+    """Default transcription backend id (env TRANSCRIPTION_BACKEND, default "basic_pitch").
+
+    A server environment naming an unknown backend fails loudly with a
+    422 (invalid_transcription_backend) on every transcription request
+    instead of silently falling back.
+    """
+    raw = (os.getenv("TRANSCRIPTION_BACKEND") or "").strip()
+    return raw or "basic_pitch"
+
+
+def get_default_transcription_preset() -> str:
+    """Default transcription sensitivity preset id (env TRANSCRIPTION_PRESET, default "balanced").
+
+    "balanced" resolves every basic-pitch knob to ``None`` (the
+    ``BASIC_PITCH_*`` env defaults), so the default request behavior is
+    identical to a request that sends no preset at all.
+    """
+    raw = (os.getenv("TRANSCRIPTION_PRESET") or "").strip()
+    return raw or "balanced"
