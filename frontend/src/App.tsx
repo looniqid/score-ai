@@ -39,6 +39,16 @@ export default function App() {
   const [warnings, setWarnings] = useState<string[]>([]);
   const [transcribeOptions, setTranscribeOptions] =
     useState<TranscribeOptionsResponse | null>(null);
+  // Draft-session flag: true while ScoreViewer holds a transcribed or
+  // restored score worth auto-saving to localStorage. Mock-only sessions
+  // never write a draft, so casual visitors get no restore banner.
+  const [draftActive, setDraftActive] = useState(false);
+  // Generated tex of a restored draft: the raw source panel shows it instead
+  // of the auto-loaded mock sample after a refresh + Restore.
+  const [restoredDraft, setRestoredDraft] = useState<{
+    generatedTex: string;
+    title: string;
+  } | null>(null);
 
   // Fetch the live server defaults for the advanced options once on mount.
   // Non-fatal: the UploadPanel falls back to its static bounds and
@@ -61,6 +71,9 @@ export default function App() {
     setLoading(true);
     setError(null);
     setWarnings([]);
+    // Reloading the mock sample ends any draft session.
+    setDraftActive(false);
+    setRestoredDraft(null);
     try {
       const data = await fetchMockScore();
       setScore(mockToScoreData(data));
@@ -93,6 +106,9 @@ export default function App() {
         source: 'transcription',
       });
       setWarnings(data.warnings);
+      // A real transcription is a draft session: enable auto-save.
+      setDraftActive(true);
+      setRestoredDraft(null);
     } catch (err) {
       const message =
         err instanceof Error ? err.message : 'Transcription failed.';
@@ -103,6 +119,17 @@ export default function App() {
   }, []);
 
   const busy = loading || transcribing;
+
+  // A stored draft was restored: treat the session as draft-active (the
+  // auto-save re-writes the key) and keep the raw source panel honest by
+  // showing the restored generated base instead of the mock sample.
+  const handleDraftRestored = useCallback(
+    (info: { generatedTex: string; title: string }) => {
+      setDraftActive(true);
+      setRestoredDraft(info);
+    },
+    [],
+  );
 
   return (
     <div className="min-h-screen bg-slate-50 text-slate-900">
@@ -119,6 +146,10 @@ export default function App() {
           {score?.source === 'transcription' ? (
             <span className="rounded-full bg-indigo-50 px-3 py-1 text-xs font-medium text-indigo-700 ring-1 ring-indigo-200">
               Transcription Ready
+            </span>
+          ) : draftActive ? (
+            <span className="rounded-full bg-amber-50 px-3 py-1 text-xs font-medium text-amber-700 ring-1 ring-amber-200">
+              Draft Session
             </span>
           ) : (
             <span className="rounded-full bg-emerald-50 px-3 py-1 text-xs font-medium text-emerald-700 ring-1 ring-emerald-200">
@@ -159,19 +190,22 @@ export default function App() {
           timeSignature={score?.time_signature}
           onReload={() => void loadSample()}
           loading={busy}
+          persistenceEnabled={draftActive}
+          onDraftRestored={handleDraftRestored}
         />
 
-        {score && (
+        {(score || restoredDraft) && (
           <details className="rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
             <summary className="cursor-pointer text-sm font-medium text-slate-700">
               Raw alphaTex Source
             </summary>
             <p className="mt-2 text-xs text-slate-400">
-              Generated source (as returned by the server) — use the score
-              editor above to edit and apply live changes.
+              Generated source (as returned by the server, or the restored
+              draft's generated base) — use the score editor above to edit
+              and apply live changes.
             </p>
             <pre className="mt-3 overflow-x-auto rounded-lg bg-slate-900 p-3 text-xs text-slate-100">
-              {score.alphatex}
+              {restoredDraft?.generatedTex ?? score?.alphatex}
             </pre>
           </details>
         )}

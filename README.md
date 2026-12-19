@@ -26,7 +26,9 @@ Both paths enforce the same duration cap (`MAX_AUDIO_DURATION_S`).
 ## Workspace features
 
 * **Live alphaTex editor** — a collapsed-by-default source panel under the score. Edit the alphaTex and **Apply** (button or **Ctrl/Cmd+Enter**); a parse failure keeps the last valid score rendered and playable while showing an inline error banner. **Reset to generated** restores the server output, and a new transcription that arrives while you hold unapplied edits never clobbers them (it waits behind a "Load new score / Keep my edits" banner).
+* **Draft auto-save & restore** — transcription sessions auto-save the generated score, applied score, editor draft, and title to your browser's `localStorage` (debounced ~450 ms, versioned under `score-ai:draft:v1`, best-effort: quota/privacy errors and corrupted payloads are handled silently). After a page refresh a subtle banner offers **Restore** / **Discard** — restoring brings back the score, any unapplied editor edits, and the working **Reset to generated**. Mock-sample-only sessions never write a draft.
 * **Score Title** — rename inline (Enter to apply, Esc to revert). The updated `\title "..."` syncs to the rendered score header, **Print / PDF**, and both download filenames.
+* **Capo selector** — set a simulated capo (Off / 1–12) next to the Score Title. On TAB/stringed scores this inserts `\capo N`, shows `Capo. fret N` above the staff, and shifts playback, the notated staff, and the exported MIDI up by N semitones while keeping the TAB fret numbers unchanged. (Notes are deliberately not rewritten — auto-transposing written notes down could go below fret 0.) Setting it back to **Off** removes the `\capo` line. No pitch effect on piano scores.
 * **Print / PDF** — opens the browser print dialog (choose "Save as PDF" to export).
 * **Download .alphatex** — the applied score as plain text; the filename comes from its `\title`.
 * **Download .mid** — client-side SMF1.0 export of the *applied* score (live alphaTex edits and custom title included) for visual rearranging in MuseScore / TuxGuitar / Guitar Pro. Trade-off: alphaTex encodes no velocities, so exported notes carry alphaTab's default velocities.
@@ -93,6 +95,17 @@ npm run dev
 
 The Vite dev server proxies `/api` → `http://127.0.0.1:8000` (with a 600 s proxy timeout for long CPU transcriptions). Open http://localhost:5173.
 
+### One-click start (Windows)
+
+After the one-time backend venv and frontend `npm install` setup above, start everything from the repo root:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\start.ps1
+# add -NoBrowser to skip opening the browser automatically
+```
+
+The launcher pre-flights `backend\.venv` and `frontend\node_modules` (clean error + setup hints when missing), warns — without failing — when the repo-root `.env` is absent (AI arrangement features stay disabled until you copy `.env.example` to `.env`), and skips either server when its port (`8000` / `5173`) is already in use, so repeated runs never spawn duplicate windows. uvicorn and Vite each run in their own titled PowerShell window; stop them by closing the windows. The script never modifies any file.
+
 ## Environment variables
 
 Loaded by `python-dotenv` from the repo-root `.env` (see `backend/app/config.py` and `.env.example`; defaults shown):
@@ -128,6 +141,13 @@ Loaded by `python-dotenv` from the repo-root `.env` (see `backend/app/config.py`
 | `USE_AUDIO_BEAT_TRACKING` | `true` | Quantize the audio path on a real beat grid (librosa `beat_track`) |
 | `TRANSCRIPTION_BACKEND` | `basic_pitch` | Default transcription backend id (must exist in the backend registry; unknown → 422) |
 | `TRANSCRIPTION_PRESET` | `balanced` | Default sensitivity preset (`balanced` / `clean` / `sensitive`) |
+
+## Continuous integration
+
+`.github/workflows/ci.yml` runs on every push / pull request to `main` with two independent jobs:
+
+* **backend** (Ubuntu, Python 3.11, pip cache) — installs `requirements.txt` plus `--no-deps basic-pitch==0.4.0` (the same TensorFlow-free install as locally) and runs the fast suite `pytest -m "not slow"`. The 9 `slow` tests need real `ffmpeg` and basic-pitch ONNX CPU inference and stay local; CI never hangs on model downloads or missing binaries.
+* **frontend** (Ubuntu, Node 22, npm cache) — `npm ci` + `npm run build` (`tsc -b && vite build`).
 
 ## Verification
 

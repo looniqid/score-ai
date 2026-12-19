@@ -8,6 +8,10 @@ interface ScoreViewerProps {
   timeSignature?: string;
   onReload?: () => void;
   loading?: boolean;
+  /** Auto-save the session to localStorage only for real draft sessions. */
+  persistenceEnabled?: boolean;
+  /** Notifies App when a stored draft was restored (badge / raw source). */
+  onDraftRestored?: (info: { generatedTex: string; title: string }) => void;
 }
 
 interface ViewToggles {
@@ -17,6 +21,84 @@ interface ViewToggles {
 }
 
 const SPEED_OPTIONS = [0.5, 0.75, 1.0, 1.25] as const;
+
+// --- Saved-draft auto-save & restore (localStorage) --------------------------
+
+const DRAFT_STORAGE_KEY = 'score-ai:draft:v1';
+const DRAFT_SCHEMA_VERSION = 1;
+const DRAFT_SAVE_DEBOUNCE_MS = 450;
+
+/** Versioned localStorage payload for the unsaved-draft auto-restore. */
+interface DraftPayload {
+  v: number;
+  generatedTex: string;
+  appliedTex: string;
+  draft: string;
+  title: string;
+  savedAt: number;
+}
+
+/**
+ * Shape-check an unknown parsed value before trusting it as a draft
+ * payload. A corrupted or foreign entry under our key reads as "no draft".
+ */
+function isValidDraftPayload(value: unknown): value is DraftPayload {
+  if (typeof value !== 'object' || value === null) return false;
+  const candidate = value as Record<string, unknown>;
+  return (
+    candidate.v === DRAFT_SCHEMA_VERSION &&
+    typeof candidate.generatedTex === 'string' &&
+    typeof candidate.appliedTex === 'string' &&
+    typeof candidate.draft === 'string' &&
+    typeof candidate.title === 'string' &&
+    typeof candidate.savedAt === 'number' &&
+    (candidate.appliedTex.trim().length > 0 ||
+      candidate.draft.trim().length > 0)
+  );
+}
+
+/**
+ * Read the saved draft. Every failure mode (localStorage unavailable in
+ * privacy mode, quota-garbled content, plain corrupted JSON, an unexpected
+ * schema) collapses to null so the app always boots normally.
+ */
+function readSavedDraft(): DraftPayload | null {
+  try {
+    const raw = window.localStorage.getItem(DRAFT_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed: unknown = JSON.parse(raw);
+    return isValidDraftPayload(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Best-effort write; quota / privacy-mode errors are silently ignored. */
+function writeSavedDraft(payload: DraftPayload): void {
+  try {
+    window.localStorage.setItem(DRAFT_STORAGE_KEY, JSON.stringify(payload));
+  } catch {
+    /* private mode / quota exceeded: skip this save */
+  }
+}
+
+/** Best-effort key removal. */
+function clearSavedDraft(): void {
+  try {
+    window.localStorage.removeItem(DRAFT_STORAGE_KEY);
+  } catch {
+    /* ignore */
+  }
+}
+
+/** Locale timestamp for the restore banner; never throws. */
+function formatDraftTime(savedAt: number): string {
+  try {
+    return new Date(savedAt).toLocaleString();
+  } catch {
+    return 'earlier';
+  }
+}
 
 /**
  * Strip characters that Windows/Unix filesystems reject, tidy whitespace, and
@@ -82,6 +164,78 @@ function upsertTitleDirective(tex: string, title: string): string {
   return `${directive}\n${tex}`;
 }
 
+// --- \capo directive (capo selector) -----------------------------------------
+
+const CAPO_MAX = 12;
+
+/**
+ * One full `\capo N` header line. Group 1 captures the fret digits, group 2
+ * the optional trailing CR, so CRLF-formatted sources round-trip cleanly.
+ */
+const CAPO_LINE_RE = /^\\capo[ \t]+(\d+)[ \t]*(\r?)$/m;
+
+/**
+ * Extract the capo fret from an alphaTex `\capo N` header (first match),
+ * clamped to 0..12. Anything malformed reads as 0 (no capo).
+ */
+function extractTexCapo(tex: string): number {
+  const match = tex.match(CAPO_LINE_RE);
+  const value = match ? Number(match[1]) : 0;
+  if (!Number.isFinite(value)) return 0;
+  return Math.max(0, Math.min(CAPO_MAX, Math.floor(value)));
+}
+
+/** The source's dominant line ending (CRLF when any CRLF pair exists). */
+function detectLineEnding(tex: string): string {
+  return tex.includes('\r\n') ? '\r\n' : '\n';
+}
+
+/**
+ * Remove the `\capo` line together with its own trailing line break only —
+ * the previous line's newline is never touched, and a `\capo` on the last
+ * line without a trailing newline leaves no stray blank line.
+ */
+function removeCapoLine(tex: string): string {
+  const match = tex.match(CAPO_LINE_RE);
+  if (!match || match.index === undefined) return tex;
+  let end = match.index + match[0].length;
+  if (tex[end] === '\r') end += 1;
+  if (tex[end] === '\n') end += 1;
+  return tex.slice(0, match.index) + tex.slice(end);
+}
+
+/**
+ * Upsert `\capo N` into the tex, mirroring upsertTitleDirective: empty tex is
+ * returned unchanged, an existing line is replaced via a replacer function
+ * (so `$`-sequences in the tex are never interpreted as replacement
+ * patterns) that re-appends the captured trailing CR so CRLF line endings
+ * survive the replace, and capo 0 removes the directive entirely. A new
+ * line is inserted with the source's dominant line ending (CRLF vs LF)
+ * right after the `\title` line when present (meta tag order is free for
+ * both the deterministic validator and alphaTab's parser), else as the new
+ * first line.
+ */
+function upsertCapoDirective(tex: string, capo: number): string {
+  if (!tex.trim()) return tex;
+  if (capo <= 0) return removeCapoLine(tex);
+  const directive = `\\capo ${capo}`;
+  if (CAPO_LINE_RE.test(tex)) {
+    return tex.replace(
+      CAPO_LINE_RE,
+      (_full: string, _digits: string, cr: string) => directive + cr,
+    );
+  }
+  const eol = detectLineEnding(tex);
+  const titleMatch = tex.match(/^\\title\s+"[^"\r\n]*"[ \t]*\r?$/m);
+  if (titleMatch && titleMatch.index !== undefined) {
+    let end = titleMatch.index + titleMatch[0].length;
+    if (tex[end] === '\r') end += 1;
+    if (tex[end] === '\n') end += 1;
+    return `${tex.slice(0, end)}${directive}${eol}${tex.slice(end)}`;
+  }
+  return `${directive}${eol}${tex}`;
+}
+
 export function ScoreViewer({
   alphatex,
   title,
@@ -89,6 +243,8 @@ export function ScoreViewer({
   timeSignature,
   onReload,
   loading = false,
+  persistenceEnabled = false,
+  onDraftRestored,
 }: ScoreViewerProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const apiRef = useRef<alphaTab.AlphaTabApi | null>(null);
@@ -116,6 +272,23 @@ export function ScoreViewer({
   // blur (Escape reverts to the applied title).
   const [titleInput, setTitleInput] = useState('');
 
+  // --- Draft auto-save & restore / capo selector state ----------------------
+  // Internal "generated" base tex: the last server-generated score (the
+  // alphatex prop) or the persisted one after a draft restore. "Reset to
+  // generated" and its button visibility use this state, so reset keeps
+  // working after a page refresh (when the prop is just the auto-loaded
+  // mock sample).
+  const [generatedTex, setGeneratedTex] = useState('');
+  // Pending restore decision, read exactly once on mount. While it is
+  // non-null the debounced save effect stays OFF, so the empty/mock initial
+  // mount can never overwrite the stored draft before the user decides to
+  // restore or discard it.
+  const [restorePrompt, setRestorePrompt] = useState<DraftPayload | null>(
+    () => readSavedDraft(),
+  );
+  // Capo select (0 = off), seeded from the applied tex like titleInput.
+  const [capoInput, setCapoInput] = useState(0);
+
   // Mirrors of the latest state for the once-registered alphaTab event
   // handlers and the prop-change effect (same pattern as viewsRef).
   const draftRef = useRef(draft);
@@ -135,6 +308,10 @@ export function ScoreViewer({
 
   const viewsRef = useRef<ViewToggles>(views);
   viewsRef.current = views;
+  // One-shot guard: when a draft is restored before the landing page's mock
+  // sample fetch resolves, the late-arriving mock prop is parked behind the
+  // pending-score banner instead of silently replacing the restored score.
+  const protectRestoredRef = useRef(false);
 
   const applyViewToggles = (
     score: alphaTab.model.Score | null,
@@ -218,13 +395,25 @@ export function ScoreViewer({
   // in pendingNewTex and show a banner instead of clobbering the draft.
   useEffect(() => {
     if (prevPropTexRef.current === alphatex) return;
+    // A restored session must not be silently replaced by the landing page's
+    // mock sample when its fetch resolves right after the user clicks
+    // Restore: park the late arrival behind the pending-score banner instead.
+    if (protectRestoredRef.current && alphatex) {
+      protectRestoredRef.current = false;
+      prevPropTexRef.current = alphatex;
+      setGeneratedTex(alphatex);
+      setPendingNewTex(alphatex);
+      return;
+    }
     prevPropTexRef.current = alphatex;
     if (!alphatex) {
       setAppliedTex('');
       setDraft('');
+      setGeneratedTex('');
       setPendingNewTex(null);
       return;
     }
+    setGeneratedTex(alphatex);
     if (draftRef.current !== appliedTexRef.current) {
       setPendingNewTex(alphatex);
       return;
@@ -255,6 +444,39 @@ export function ScoreViewer({
   useEffect(() => {
     setTitleInput(extractTexTitle(appliedTex) ?? title ?? 'Untitled');
   }, [appliedTex, title]);
+
+  // Seed the Capo select from the applied tex so hand edits in the live
+  // alphaTex editor (Apply), pending-score loads, and restores re-sync the
+  // selector to whatever the score actually contains.
+  useEffect(() => {
+    setCapoInput(extractTexCapo(appliedTex));
+  }, [appliedTex]);
+
+  // Debounced draft auto-save. Active only for transcription/draft sessions
+  // (persistenceEnabled from App), only with meaningful content (an applied
+  // score), and never while a restore decision is still pending — that gate
+  // is what keeps the empty/mock initial mount from overwriting a saved
+  // draft. Writes are best-effort: quota or privacy-mode failures are
+  // silently ignored.
+  useEffect(() => {
+    if (!persistenceEnabled) return;
+    if (restorePrompt !== null) return;
+    if (!appliedTex.trim()) return;
+    const payload: DraftPayload = {
+      v: DRAFT_SCHEMA_VERSION,
+      generatedTex,
+      appliedTex,
+      draft,
+      title: extractTexTitle(appliedTex) ?? titleInput,
+      savedAt: Date.now(),
+    };
+    const timer = window.setTimeout(() => {
+      writeSavedDraft(payload);
+    }, DRAFT_SAVE_DEBOUNCE_MS);
+    return () => {
+      window.clearTimeout(timer);
+    };
+  }, [persistenceEnabled, restorePrompt, appliedTex, draft, generatedTex, titleInput]);
 
   useEffect(() => {
     const api = apiRef.current;
@@ -299,10 +521,13 @@ export function ScoreViewer({
    * the Score Title commit (clean-draft case). Sets lastLoadedTexRef before
    * api.tex() so the [appliedTex] effect never double-loads (even when
    * appliedTex already equals the tex and the effect would not re-run
-   * anyway).
+   * anyway). `options.draftOverride` seeds the editor with a different
+   * text than the tex being rendered: draft Restore renders the saved
+   * appliedTex in one guarded api.tex() call while keeping the exact saved
+   * (possibly-dirty) draft in the editor.
    */
-  const applyTexNow = (tex: string) => {
-    setDraft(tex);
+  const applyTexNow = (tex: string, options?: { draftOverride?: string }) => {
+    setDraft(options?.draftOverride ?? tex);
     setPendingNewTex(null);
     const api = apiRef.current;
     if (api && tex.trim()) {
@@ -328,7 +553,7 @@ export function ScoreViewer({
   };
 
   const handleResetToGenerated = () => {
-    applyTexNow(alphatex);
+    applyTexNow(generatedTex);
   };
 
   const handleLoadNewScore = () => {
@@ -338,6 +563,62 @@ export function ScoreViewer({
 
   const handleKeepMyEdits = () => {
     setPendingNewTex(null);
+  };
+
+  // --- Saved-draft restore / discard -----------------------------------------
+
+  /**
+   * Restore the saved draft: the internal generated base, the last applied
+   * tex (rendered once through the guarded single-load pipeline — it is by
+   * definition the last successfully rendered score), and the exact saved
+   * editor draft via `draftOverride` (so a dirty draft keeps its text and
+   * the "Unapplied edits" badge). The stored key is deliberately NOT
+   * removed here: only the banner is cleared, and the debounced auto-save
+   * (re-enabled by App via persistenceEnabled) overwrites it — a refresh
+   * within the debounce window still finds the previous draft. When the
+   * mock sample has not arrived yet, arm the one-shot guard so its late
+   * arrival is parked instead of replacing the restored score.
+   */
+  const handleRestoreDraft = () => {
+    const payload = restorePrompt;
+    if (!payload) return;
+    setRestorePrompt(null);
+    if (!alphatex.trim()) protectRestoredRef.current = true;
+    setGeneratedTex(payload.generatedTex);
+    applyTexNow(payload.appliedTex, { draftOverride: payload.draft });
+    onDraftRestored?.({
+      generatedTex: payload.generatedTex,
+      title: payload.title,
+    });
+  };
+
+  /** Drop the stored draft and resume normal (non-prompted) behavior. */
+  const handleDiscardDraft = () => {
+    setRestorePrompt(null);
+    clearSavedDraft();
+  };
+
+  // --- Capo selector -----------------------------------------------------------
+
+  /**
+   * Commit the Capo select (immediate on change; mirrors commitScoreTitle):
+   * upsert/remove `\capo N` in the BASE tex (the dirty draft when the editor
+   * holds unapplied edits, else appliedTex). Clean draft: applied now via
+   * the guarded single-load pipeline — the "Capo. fret N" header, playback
+   * pitch, Print/PDF, and both downloads pick it up automatically. Dirty
+   * draft: staged into the draft so the user's edits are never clobbered.
+   */
+  const commitCapo = (capo: number) => {
+    setCapoInput(capo);
+    const baseTex = draft !== appliedTex ? draft : appliedTex;
+    if (!baseTex.trim()) return;
+    if (capo === extractTexCapo(baseTex)) return;
+    const newTex = upsertCapoDirective(baseTex, capo);
+    if (draft !== appliedTex) {
+      setDraft(newTex);
+      return;
+    }
+    applyTexNow(newTex);
   };
 
   // --- Score Title (custom rename) ------------------------------------------
@@ -595,6 +876,32 @@ export function ScoreViewer({
         </div>
       </div>
 
+      {/* Saved-draft restore prompt: subtle and non-intrusive — the mock
+          sample loads normally behind it, and no auto-save runs until it
+          is resolved with Restore or Discard. */}
+      {restorePrompt && (
+        <div className="flex flex-wrap items-center gap-2 border-b border-amber-200 bg-amber-50 px-4 py-2 text-sm text-amber-800">
+          <span>
+            Unsaved draft found ({restorePrompt.title}, saved{' '}
+            {formatDraftTime(restorePrompt.savedAt)}).
+          </span>
+          <button
+            type="button"
+            onClick={handleRestoreDraft}
+            className="rounded-md border border-amber-300 bg-white px-2.5 py-1 text-xs font-medium text-amber-800 transition hover:bg-amber-100"
+          >
+            Restore
+          </button>
+          <button
+            type="button"
+            onClick={handleDiscardDraft}
+            className="rounded-md border border-amber-300 bg-white px-2.5 py-1 text-xs font-medium text-amber-800 transition hover:bg-amber-100"
+          >
+            Discard
+          </button>
+        </div>
+      )}
+
       {/* Metadata Bar / Score Title */}
       {(appliedTex || title || bpm || timeSignature) && (
         <div className="flex flex-wrap items-center gap-4 border-b border-slate-100 bg-slate-50/70 px-4 py-2 text-xs text-slate-600">
@@ -616,6 +923,29 @@ export function ScoreViewer({
               placeholder="Untitled"
               className="w-56 rounded-md border border-slate-300 bg-white px-2 py-1 text-xs font-semibold text-slate-800 focus:border-indigo-500 focus:outline-none disabled:cursor-not-allowed disabled:bg-slate-100 disabled:opacity-60"
             />
+          </label>
+          <label
+            className="flex items-center gap-1.5"
+            title="Simulate a capo at fret N on TAB/stringed scores: shows 'Capo. fret N' above the staff and shifts playback, the notated staff, and the exported MIDI up by N semitones while keeping the TAB fret numbers unchanged. No pitch effect on piano scores."
+          >
+            <span className="font-semibold uppercase tracking-wide text-slate-400">
+              Capo
+            </span>
+            <select
+              value={capoInput}
+              onChange={(event) => commitCapo(Number(event.target.value))}
+              disabled={!appliedTex.trim()}
+              className="rounded-md border border-slate-300 bg-white px-2 py-1 text-xs font-semibold text-slate-800 focus:border-indigo-500 focus:outline-none disabled:cursor-not-allowed disabled:bg-slate-100 disabled:opacity-60"
+            >
+              <option value={0}>Off</option>
+              {Array.from({ length: CAPO_MAX }, (_, i) => i + 1).map(
+                (fret) => (
+                  <option key={fret} value={fret}>
+                    {fret}
+                  </option>
+                ),
+              )}
+            </select>
           </label>
           {bpm && <span>Tempo: {bpm} BPM</span>}
           {timeSignature && <span>Time: {timeSignature}</span>}
@@ -669,7 +999,7 @@ export function ScoreViewer({
               )}
             </div>
             <div className="flex items-center gap-2">
-              {draft !== alphatex && (
+              {(draft !== generatedTex || appliedTex !== generatedTex) && (
                 <button
                   type="button"
                   onClick={handleResetToGenerated}
