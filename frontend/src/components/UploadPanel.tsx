@@ -7,8 +7,10 @@ import {
   type FormEvent,
 } from 'react';
 import type {
+  TranscribeAdvancedOptions,
   TranscribeInstrument,
   TranscribeMode,
+  TranscribeOptionsResponse,
   TranscribeParams,
   TranscribeQuantize,
 } from '../services/api';
@@ -27,6 +29,13 @@ function isMidiFile(file: File): boolean {
 
 type SourceMode = 'file' | 'url';
 type TimeSignatureOption = '4/4' | '3/4' | '6/8';
+/** '' = Server default, 'on' = force on, 'off' = force off. */
+type TriStateOption = '' | 'on' | 'off';
+
+// Fallback bounds used until the server's live options arrive (the GET
+// /api/transcribe-options fetch in App is non-fatal).
+const FALLBACK_FRET_MIN = 0;
+const FALLBACK_FRET_MAX = 22;
 
 const TIME_SIGNATURES: TimeSignatureOption[] = ['4/4', '3/4', '6/8'];
 
@@ -61,9 +70,15 @@ export function stripExtension(filename: string): string {
 interface UploadPanelProps {
   onSubmit: (params: TranscribeParams) => void;
   transcribing: boolean;
+  /** Live server defaults from GET /api/transcribe-options (null = loading/failed). */
+  transcribeOptions?: TranscribeOptionsResponse | null;
 }
 
-export function UploadPanel({ onSubmit, transcribing }: UploadPanelProps) {
+export function UploadPanel({
+  onSubmit,
+  transcribing,
+  transcribeOptions = null,
+}: UploadPanelProps) {
   const [sourceMode, setSourceMode] = useState<SourceMode>('file');
   const [file, setFile] = useState<File | null>(null);
   const [url, setUrl] = useState('');
@@ -73,6 +88,11 @@ export function UploadPanel({ onSubmit, transcribing }: UploadPanelProps) {
   const [quantize, setQuantize] = useState<TranscribeQuantize>('16th');
   const [mode, setMode] = useState<TranscribeMode>('full');
   const [bpmInput, setBpmInput] = useState('');
+  // Advanced options (audio path only): '' = Server default.
+  const [beatTracking, setBeatTracking] = useState<TriStateOption>('');
+  const [overtoneFilter, setOvertoneFilter] = useState<TriStateOption>('');
+  const [dropHighNotes, setDropHighNotes] = useState<TriStateOption>('');
+  const [fretInput, setFretInput] = useState('');
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -114,9 +134,30 @@ export function UploadPanel({ onSubmit, transcribing }: UploadPanelProps) {
     file !== null && isMidiFile(file) ? MIDI_SOFT_MAX_BYTES : SOFT_MAX_BYTES;
   const oversize = file !== null && file.size > softLimit;
 
+  // --- Advanced options (audio path only) ---------------------------------
+  // All controls are disabled when a .mid/.midi file is selected: the
+  // backend's fast path ignores them entirely.
+  const midiSelected = sourceMode === 'file' && file !== null && isMidiFile(file);
+  const fretMin = transcribeOptions?.guitar_fret_min ?? FALLBACK_FRET_MIN;
+  const fretMax = transcribeOptions?.guitar_fret_max ?? FALLBACK_FRET_MAX;
+  // Empty or whitespace-only input = "use the server default"; clearing the
+  // input cleanly resets back to the default without blocking submit.
+  const fretTrimmed = fretInput.trim();
+  const fretNumber = fretTrimmed === '' ? null : Number(fretTrimmed);
+  const fretValid =
+    fretNumber === null ||
+    (Number.isInteger(fretNumber) && fretNumber >= fretMin && fretNumber <= fretMax);
+  const advancedDirty =
+    beatTracking !== '' ||
+    overtoneFilter !== '' ||
+    dropHighNotes !== '' ||
+    fretNumber !== null;
+  const advancedControlsDisabled = transcribing || midiSelected;
+
   const canSubmit =
     !transcribing &&
     bpmValid &&
+    fretValid &&
     (sourceMode === 'file'
       ? file !== null
       : url.trim() !== '' && urlValid);
@@ -159,6 +200,23 @@ export function UploadPanel({ onSubmit, transcribing }: UploadPanelProps) {
   const handleSubmit = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     if (!canSubmit) return;
+    // Only include the advanced object when at least one override is set;
+    // each set field is a real boolean/number so the API client appends
+    // exactly the fields the user chose.
+    const advanced: TranscribeAdvancedOptions | undefined = advancedDirty
+      ? {
+          ...(beatTracking !== ''
+            ? { use_audio_beat_tracking: beatTracking === 'on' }
+            : {}),
+          ...(overtoneFilter !== ''
+            ? { overtone_filter_enabled: overtoneFilter === 'on' }
+            : {}),
+          ...(dropHighNotes !== ''
+            ? { drop_high_out_of_range_notes: dropHighNotes === 'on' }
+            : {}),
+          ...(fretNumber !== null ? { max_guitar_fret_audio: fretNumber } : {}),
+        }
+      : undefined;
     onSubmit({
       file: sourceMode === 'file' ? file : null,
       url: sourceMode === 'url' ? url.trim() : undefined,
@@ -167,6 +225,7 @@ export function UploadPanel({ onSubmit, transcribing }: UploadPanelProps) {
       instrument,
       quantize,
       mode,
+      advanced,
     });
   };
 
@@ -419,6 +478,126 @@ export function UploadPanel({ onSubmit, transcribing }: UploadPanelProps) {
           )}
         </label>
       </div>
+
+      {/* Advanced transcription options (audio path only) */}
+      <details className="rounded-lg border border-slate-200 bg-slate-50/60 p-3">
+        <summary className="cursor-pointer select-none text-sm font-medium text-slate-700">
+          Advanced Options
+          {advancedDirty && (
+            <span className="ml-2 rounded-full bg-indigo-100 px-2 py-0.5 text-xs font-medium text-indigo-700 ring-1 ring-indigo-200">
+              customized
+            </span>
+          )}
+        </summary>
+        <p className="mt-2 text-xs text-slate-500">
+          These apply to the audio transcription path only. Leave everything
+          on “Server default” to use the server’s configured values.
+          {midiSelected && (
+            <span className="ml-1 font-medium text-slate-600">
+              Direct .mid/.midi uploads skip audio transcription, so these
+              options are ignored for the selected file.
+            </span>
+          )}
+        </p>
+        <div className="mt-3 flex flex-wrap items-end gap-4">
+          <label className="flex flex-col gap-1 text-sm">
+            <span className="font-medium text-slate-700">Beat Tracking</span>
+            <select
+              value={beatTracking}
+              onChange={(event) =>
+                setBeatTracking(event.target.value as TriStateOption)
+              }
+              disabled={advancedControlsDisabled}
+              className={SELECT_CLASS}
+            >
+              <option value="">
+                Server default ({transcribeOptions
+                  ? transcribeOptions.use_audio_beat_tracking
+                    ? 'On'
+                    : 'Off'
+                  : 'loading…'})
+              </option>
+              <option value="on">On</option>
+              <option value="off">Off</option>
+            </select>
+          </label>
+
+          <label className="flex flex-col gap-1 text-sm">
+            <span className="font-medium text-slate-700">Overtone Filter</span>
+            <select
+              value={overtoneFilter}
+              onChange={(event) =>
+                setOvertoneFilter(event.target.value as TriStateOption)
+              }
+              disabled={advancedControlsDisabled}
+              className={SELECT_CLASS}
+            >
+              <option value="">
+                Server default ({transcribeOptions
+                  ? transcribeOptions.overtone_filter_enabled
+                    ? 'On'
+                    : 'Off'
+                  : 'loading…'})
+              </option>
+              <option value="on">On</option>
+              <option value="off">Off</option>
+            </select>
+          </label>
+
+          <label className="flex flex-col gap-1 text-sm">
+            <span className="font-medium text-slate-700">Drop High Notes</span>
+            <select
+              value={dropHighNotes}
+              onChange={(event) =>
+                setDropHighNotes(event.target.value as TriStateOption)
+              }
+              disabled={advancedControlsDisabled}
+              className={SELECT_CLASS}
+            >
+              <option value="">
+                Server default ({transcribeOptions
+                  ? transcribeOptions.drop_high_out_of_range_notes
+                    ? 'On'
+                    : 'Off'
+                  : 'loading…'})
+              </option>
+              <option value="on">On</option>
+              <option value="off">Off</option>
+            </select>
+          </label>
+
+          <label className="flex flex-col gap-1 text-sm">
+            <span className="font-medium text-slate-700">
+              Max Fret{' '}
+              <span className="font-normal text-slate-400">
+                (blank = auto)
+              </span>
+            </span>
+            <input
+              type="number"
+              min={fretMin}
+              max={fretMax}
+              step={1}
+              placeholder={`Server default (${
+                transcribeOptions?.max_guitar_fret_audio ?? '…'
+              })`}
+              value={fretInput}
+              onChange={(event) => setFretInput(event.target.value)}
+              disabled={advancedControlsDisabled}
+              className={`w-40 rounded-md border px-2.5 py-1.5 text-sm text-slate-800 placeholder:text-slate-400 focus:outline-none ${
+                fretValid
+                  ? 'border-slate-300 focus:border-indigo-500'
+                  : 'border-red-300 focus:border-red-500'
+              } disabled:bg-slate-100`}
+            />
+            {!fretValid && (
+              <span className="text-xs text-red-600">
+                Enter {fretMin}–{fretMax} or leave blank.
+              </span>
+            )}
+          </label>
+        </div>
+      </details>
 
       {/* Submit */}
       <div className="flex items-center gap-3">

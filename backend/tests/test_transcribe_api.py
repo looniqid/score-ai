@@ -18,6 +18,7 @@ from fastapi.testclient import TestClient
 from app.main import app
 from app.services.alphatex_validator import validate_alphatex
 from app.services.audio_fetcher import AudioFetchError
+from app.services.midi_to_alphatex import ConversionResult
 from app.services.transcriber import TranscriptionError
 
 client = TestClient(app)
@@ -395,4 +396,263 @@ def test_oversized_duration_midi_returns_413(tmp_path: Path, monkeypatch) -> Non
     assert response.status_code == 413
     assert response.json()["detail"]["code"] == "audio_too_long"
     # Cleanup guarantee identical to every other failure path.
+    assert list(tmp_path.glob("score_ai_*")) == []
+
+
+# --- v2 Step 1: advanced transcription options ------------------------------
+
+_OPTIONS_ENV_VARS = (
+    "USE_AUDIO_BEAT_TRACKING",
+    "OVERTONE_FILTER_ENABLED",
+    "DROP_HIGH_OUT_OF_RANGE_NOTES",
+    "MAX_GUITAR_FRET_AUDIO",
+)
+
+
+def test_transcribe_options_reflects_env(monkeypatch) -> None:
+    monkeypatch.setenv("USE_AUDIO_BEAT_TRACKING", "false")
+    monkeypatch.setenv("OVERTONE_FILTER_ENABLED", "false")
+    monkeypatch.setenv("DROP_HIGH_OUT_OF_RANGE_NOTES", "false")
+    monkeypatch.setenv("MAX_GUITAR_FRET_AUDIO", "12")
+    response = client.get("/api/transcribe-options")
+    assert response.status_code == 200
+    assert response.json() == {
+        "use_audio_beat_tracking": False,
+        "overtone_filter_enabled": False,
+        "drop_high_out_of_range_notes": False,
+        "max_guitar_fret_audio": 12,
+        "guitar_fret_min": 0,
+        "guitar_fret_max": 22,
+    }
+
+
+def test_transcribe_options_defaults_when_env_unset(monkeypatch) -> None:
+    for var in _OPTIONS_ENV_VARS:
+        monkeypatch.delenv(var, raising=False)
+    response = client.get("/api/transcribe-options")
+    assert response.status_code == 200
+    data = response.json()
+    assert data["use_audio_beat_tracking"] is True
+    assert data["overtone_filter_enabled"] is True
+    assert data["drop_high_out_of_range_notes"] is True
+    assert data["max_guitar_fret_audio"] == 22
+    assert data["guitar_fret_min"] == 0
+    assert data["guitar_fret_max"] == 22
+
+
+def _fake_conversion_result() -> ConversionResult:
+    return ConversionResult(
+        alphatex='\\title "Spy"\n\\tempo 90\n\\ts 4 4\n.\n3.5.4',
+        bpm=90,
+        warnings=[],
+    )
+
+
+def _stub_audio_pipeline(monkeypatch, captured: dict) -> None:
+    """Stub ffmpeg + basic-pitch so the audio path runs without binaries."""
+
+    def fake_normalize(input_path, workspace, **kwargs):
+        return Path(workspace) / "fake.wav"
+
+    def fake_enforce(wav_path, max_duration_s):
+        return 1.0
+
+    def fake_transcribe(wav_path, **kwargs):
+        captured.update(kwargs)
+        return _fake_conversion_result()
+
+    monkeypatch.setattr("app.main.normalize_to_wav", fake_normalize)
+    monkeypatch.setattr("app.main.enforce_duration_limit", fake_enforce)
+    monkeypatch.setattr("app.main.transcribe_wav", fake_transcribe)
+
+
+def test_advanced_options_forwarded_on_audio_path(
+    tmp_path: Path, monkeypatch
+) -> None:
+    captured: dict = {}
+    _stub_audio_pipeline(monkeypatch, captured)
+    response = client.post(
+        "/api/transcribe",
+        files={"file": ("song.wav", b"xx", "audio/wav")},
+        data={
+            "use_audio_beat_tracking": "false",
+            "overtone_filter_enabled": "true",
+            "drop_high_out_of_range_notes": "false",
+            "max_guitar_fret_audio": "12",
+        },
+    )
+    assert response.status_code == 200, response.text
+    assert captured["use_audio_beat_tracking"] is False
+    assert captured["overtone_filter_enabled"] is True
+    assert captured["drop_high_out_of_range_notes"] is False
+    assert captured["max_guitar_fret_audio"] == 12
+    # Standard fields still flow through untouched.
+    assert captured["instrument"] == "guitar"
+    assert captured["quantize"] == "16th"
+
+
+def test_advanced_options_omitted_fields_are_none(
+    tmp_path: Path, monkeypatch
+) -> None:
+    # Backwards compatibility: a request without any advanced fields must
+    # resolve every override to None (server defaults).
+    captured: dict = {}
+    _stub_audio_pipeline(monkeypatch, captured)
+    response = client.post(
+        "/api/transcribe",
+        files={"file": ("song.wav", b"xx", "audio/wav")},
+    )
+    assert response.status_code == 200, response.text
+    assert captured["use_audio_beat_tracking"] is None
+    assert captured["overtone_filter_enabled"] is None
+    assert captured["drop_high_out_of_range_notes"] is None
+    assert captured["max_guitar_fret_audio"] is None
+
+
+def test_advanced_options_empty_fields_are_none(
+    tmp_path: Path, monkeypatch
+) -> None:
+    # Omitted, empty (""), and whitespace-only fields all mean "unset".
+    captured: dict = {}
+    _stub_audio_pipeline(monkeypatch, captured)
+    response = client.post(
+        "/api/transcribe",
+        files={"file": ("song.wav", b"xx", "audio/wav")},
+        data={
+            "use_audio_beat_tracking": "",
+            "overtone_filter_enabled": "   ",
+            "drop_high_out_of_range_notes": "",
+            "max_guitar_fret_audio": " ",
+        },
+    )
+    assert response.status_code == 200, response.text
+    assert captured["use_audio_beat_tracking"] is None
+    assert captured["overtone_filter_enabled"] is None
+    assert captured["drop_high_out_of_range_notes"] is None
+    assert captured["max_guitar_fret_audio"] is None
+
+
+def test_rejects_invalid_use_audio_beat_tracking() -> None:
+    response = client.post(
+        "/api/transcribe",
+        files={"file": ("a.wav", b"xx", "audio/wav")},
+        data={"use_audio_beat_tracking": "maybe"},
+    )
+    assert response.status_code == 422
+    assert response.json()["detail"]["code"] == "invalid_use_audio_beat_tracking"
+
+
+def test_rejects_invalid_overtone_filter_enabled() -> None:
+    response = client.post(
+        "/api/transcribe",
+        files={"file": ("a.wav", b"xx", "audio/wav")},
+        data={"overtone_filter_enabled": "banana"},
+    )
+    assert response.status_code == 422
+    assert response.json()["detail"]["code"] == "invalid_overtone_filter_enabled"
+
+
+def test_rejects_invalid_drop_high_out_of_range_notes() -> None:
+    response = client.post(
+        "/api/transcribe",
+        files={"file": ("a.wav", b"xx", "audio/wav")},
+        data={"drop_high_out_of_range_notes": "yes please"},
+    )
+    assert response.status_code == 422
+    assert (
+        response.json()["detail"]["code"] == "invalid_drop_high_out_of_range_notes"
+    )
+
+
+def test_rejects_non_integer_max_guitar_fret() -> None:
+    response = client.post(
+        "/api/transcribe",
+        files={"file": ("a.wav", b"xx", "audio/wav")},
+        data={"max_guitar_fret_audio": "abc"},
+    )
+    assert response.status_code == 422
+    assert response.json()["detail"]["code"] == "invalid_max_guitar_fret_audio"
+
+
+@pytest.mark.parametrize("fret", ["-1", "23", "25", "99"])
+def test_rejects_out_of_range_max_guitar_fret(fret: str) -> None:
+    response = client.post(
+        "/api/transcribe",
+        files={"file": ("a.wav", b"xx", "audio/wav")},
+        data={"max_guitar_fret_audio": fret},
+    )
+    assert response.status_code == 422
+    assert response.json()["detail"]["code"] == "invalid_max_guitar_fret_audio"
+
+
+@pytest.mark.parametrize("fret", ["0", "12", "22"])
+def test_accepts_boundary_max_guitar_fret(
+    tmp_path: Path, monkeypatch, fret: str
+) -> None:
+    captured: dict = {}
+    _stub_audio_pipeline(monkeypatch, captured)
+    response = client.post(
+        "/api/transcribe",
+        files={"file": ("song.wav", b"xx", "audio/wav")},
+        data={"max_guitar_fret_audio": fret},
+    )
+    assert response.status_code == 200, response.text
+    assert captured["max_guitar_fret_audio"] == int(fret)
+
+
+def test_midi_upload_ignores_advanced_options_with_warning(
+    tmp_path: Path, monkeypatch
+) -> None:
+    # The .mid/.midi fast path must ignore every valid override (its own
+    # fixed conversion behavior stays intact) and append a warning naming
+    # the ignored fields.
+    import app.main as app_main
+
+    monkeypatch.setenv("TEMP_DIR", str(tmp_path))
+    captured: dict = {}
+    real_convert = app_main.convert_midi_to_validated_alphatex
+
+    def spy(*args, **kwargs):
+        captured.update(kwargs)
+        return real_convert(*args, **kwargs)
+
+    monkeypatch.setattr("app.main.convert_midi_to_validated_alphatex", spy)
+    mid = _write_midi_file(tmp_path / "melody.mid")
+    with mid.open("rb") as handle:
+        response = client.post(
+            "/api/transcribe",
+            files={"file": ("melody.mid", handle, "audio/midi")},
+            data={
+                "use_audio_beat_tracking": "false",
+                "overtone_filter_enabled": "true",
+                "drop_high_out_of_range_notes": "false",
+                "max_guitar_fret_audio": "12",
+            },
+        )
+    assert response.status_code == 200, response.text
+    data = response.json()
+    # MIDI fast-path conversion flags are unchanged by the overrides.
+    assert captured.get("overtone_filter_enabled") is False
+    assert captured.get("drop_high_out_of_range") is False
+    assert captured.get("max_fret_audio") is None
+    assert any(
+        "Advanced transcription options" in w and "ignored" in w
+        for w in data["warnings"]
+    )
+    assert list(tmp_path.glob("score_ai_*")) == []
+
+
+def test_midi_upload_without_overrides_appends_no_ignore_warning(
+    tmp_path: Path, monkeypatch
+) -> None:
+    monkeypatch.setenv("TEMP_DIR", str(tmp_path))
+    mid = _write_midi_file(tmp_path / "melody.mid")
+    with mid.open("rb") as handle:
+        response = client.post(
+            "/api/transcribe",
+            files={"file": ("melody.mid", handle, "audio/midi")},
+        )
+    assert response.status_code == 200, response.text
+    data = response.json()
+    assert not any("Advanced transcription options" in w for w in data["warnings"])
     assert list(tmp_path.glob("score_ai_*")) == []

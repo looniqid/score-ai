@@ -397,7 +397,7 @@ def test_transcribe_wav_forwards_extracted_beat_times(
     _stub_basic_pitch(monkeypatch)
     fake_beats = [0.0, 1.0, 2.0, 3.0, 4.0]
     monkeypatch.setattr(
-        transcriber_mod, "_extract_beat_times", lambda wav: list(fake_beats)
+        transcriber_mod, "_extract_beat_times", lambda wav, **kwargs: list(fake_beats)
     )
     captured: dict = {}
     real_convert = transcriber_mod.convert_midi_to_validated_alphatex
@@ -421,7 +421,9 @@ def test_transcribe_wav_warns_when_beat_tracking_finds_no_grid(
     import app.services.transcriber as transcriber_mod
 
     _stub_basic_pitch(monkeypatch)
-    monkeypatch.setattr(transcriber_mod, "_extract_beat_times", lambda wav: None)
+    monkeypatch.setattr(
+        transcriber_mod, "_extract_beat_times", lambda wav, **kwargs: None
+    )
     monkeypatch.delenv("USE_AUDIO_BEAT_TRACKING", raising=False)
     captured: dict = {}
     real_convert = transcriber_mod.convert_midi_to_validated_alphatex
@@ -446,4 +448,136 @@ def test_transcribe_wav_env_disable_skips_beat_tracking_and_warning(
     _stub_basic_pitch(monkeypatch)
     monkeypatch.setenv("USE_AUDIO_BEAT_TRACKING", "false")
     result = transcribe_wav(sine_wav, instrument="piano")
+    assert not any("no usable beat grid" in w for w in result.warnings)
+
+
+# --- v2 Step 1: per-request advanced option overrides (fast) ------------------
+
+
+def test_extract_beat_times_enabled_override_false_skips_librosa(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import librosa
+
+    # Env toggle ON but request override enabled=False: librosa must never
+    # be touched and None is returned.
+    monkeypatch.setenv("USE_AUDIO_BEAT_TRACKING", "true")
+    called = {"load": False}
+
+    def fake_load(*args, **kwargs):
+        called["load"] = True
+        raise RuntimeError("librosa.load must not run when the override is off")
+
+    monkeypatch.setattr(librosa, "load", fake_load)
+    assert _extract_beat_times(tmp_path / "x.wav", enabled=False) is None
+    assert not called["load"]
+
+
+def test_extract_beat_times_enabled_override_true_runs_despite_env_off(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import librosa
+    import numpy as np
+
+    # Env toggle OFF but request override enabled=True: the librosa pipeline
+    # runs anyway (same wiring as the env-driven test above).
+    monkeypatch.setenv("USE_AUDIO_BEAT_TRACKING", "false")
+    seen: dict = {}
+
+    def fake_load(path, sr=None, mono=None):
+        seen["load_sr"] = sr
+        return np.zeros(22050 * 4, dtype=np.float32), sr
+
+    def fake_onset_strength(*, y=None, sr=None, hop_length=None):
+        seen["onset_hop"] = hop_length
+        return np.zeros(64, dtype=np.float32)
+
+    def fake_beat_track(*, onset_envelope=None, sr=None, hop_length=None):
+        seen["beat_hop"] = hop_length
+        return 60.0, [0, 43, 86, 129, 172]
+
+    monkeypatch.setattr(librosa, "load", fake_load)
+    monkeypatch.setattr(librosa.onset, "onset_strength", fake_onset_strength)
+    monkeypatch.setattr(librosa.beat, "beat_track", fake_beat_track)
+    beats = _extract_beat_times(tmp_path / "missing.wav", enabled=True)
+    assert seen == {"load_sr": 22050, "onset_hop": 512, "beat_hop": 512}
+    assert beats is not None
+    assert len(beats) == 5
+
+
+def test_transcribe_wav_forwards_advanced_overrides(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sine_wav: Path
+) -> None:
+    # Wiring spy: the four request-level overrides must reach
+    # convert_midi_to_validated_alphatex, and the resolved beat-tracking
+    # value must reach _extract_beat_times (override False -> enabled=False,
+    # no fixed-grid fallback warning).
+    import app.services.transcriber as transcriber_mod
+
+    _stub_basic_pitch(monkeypatch)
+    seen: dict = {}
+
+    def fake_extract(wav, enabled=None):
+        seen["enabled"] = enabled
+        return None
+
+    monkeypatch.setattr(transcriber_mod, "_extract_beat_times", fake_extract)
+    captured: dict = {}
+    real_convert = transcriber_mod.convert_midi_to_validated_alphatex
+
+    def spy(*args, **kwargs):
+        captured.update(kwargs)
+        return real_convert(*args, **kwargs)
+
+    monkeypatch.setattr(transcriber_mod, "convert_midi_to_validated_alphatex", spy)
+    result = transcribe_wav(
+        sine_wav,
+        instrument="guitar",
+        use_audio_beat_tracking=False,
+        overtone_filter_enabled=False,
+        drop_high_out_of_range_notes=True,
+        max_guitar_fret_audio=12,
+    )
+    assert seen["enabled"] is False
+    assert captured.get("overtone_filter_enabled") is False
+    assert captured.get("drop_high_out_of_range") is True
+    assert captured.get("max_fret_audio") == 12
+    assert captured.get("beat_times") is None
+    # Beat tracking was turned off on purpose: no fallback warning.
+    assert not any("no usable beat grid" in w for w in result.warnings)
+    assert validate_alphatex(result.alphatex).valid
+
+
+def test_transcribe_wav_resolved_beat_flag_follows_env_default(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sine_wav: Path
+) -> None:
+    # No override supplied: _extract_beat_times receives the env default.
+    import app.services.transcriber as transcriber_mod
+
+    _stub_basic_pitch(monkeypatch)
+    monkeypatch.delenv("USE_AUDIO_BEAT_TRACKING", raising=False)
+    seen: dict = {}
+
+    def fake_extract(wav, enabled=None):
+        seen["enabled"] = enabled
+        return None
+
+    monkeypatch.setattr(transcriber_mod, "_extract_beat_times", fake_extract)
+    transcribe_wav(sine_wav, instrument="piano")
+    assert seen["enabled"] is True
+
+
+def test_transcribe_wav_beat_override_off_silences_fallback_warning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sine_wav: Path
+) -> None:
+    # Env default is ON (so extraction "fails"), but the request override
+    # turned beat tracking OFF: no fallback warning may be appended.
+    import app.services.transcriber as transcriber_mod
+
+    _stub_basic_pitch(monkeypatch)
+    monkeypatch.delenv("USE_AUDIO_BEAT_TRACKING", raising=False)
+    monkeypatch.setattr(
+        transcriber_mod, "_extract_beat_times", lambda wav, **kwargs: None
+    )
+    result = transcribe_wav(sine_wav, instrument="piano", use_audio_beat_tracking=False)
     assert not any("no usable beat grid" in w for w in result.warnings)

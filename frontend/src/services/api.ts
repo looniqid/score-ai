@@ -28,6 +28,30 @@ export interface TranscribeParams {
   quantize: TranscribeQuantize;
   /** Conversion mode: full arrangement (default) or single-note lead melody. */
   mode?: TranscribeMode;
+  /** Optional per-request overrides (audio path only; omitted = server default). */
+  advanced?: TranscribeAdvancedOptions;
+}
+
+// --- v2 Step 1: advanced transcription options (audio path only) -------------
+
+export interface TranscribeAdvancedOptions {
+  /** Override the server's USE_AUDIO_BEAT_TRACKING default. */
+  use_audio_beat_tracking?: boolean;
+  /** Override the server's OVERTONE_FILTER_ENABLED default. */
+  overtone_filter_enabled?: boolean;
+  /** Override the server's DROP_HIGH_OUT_OF_RANGE_NOTES default. */
+  drop_high_out_of_range_notes?: boolean;
+  /** Audio-path max fret (0-22); overrides MAX_GUITAR_FRET_AUDIO. */
+  max_guitar_fret_audio?: number;
+}
+
+export interface TranscribeOptionsResponse {
+  use_audio_beat_tracking: boolean;
+  overtone_filter_enabled: boolean;
+  drop_high_out_of_range_notes: boolean;
+  max_guitar_fret_audio: number;
+  guitar_fret_min: number;
+  guitar_fret_max: number;
 }
 
 export interface TranscribeResponse {
@@ -127,6 +151,16 @@ export async function fetchMockScore(): Promise<MockScoreResponse> {
   return response.json() as Promise<MockScoreResponse>;
 }
 
+export async function fetchTranscribeOptions(): Promise<TranscribeOptionsResponse> {
+  const response = await fetch('/api/transcribe-options');
+  if (!response.ok) {
+    throw new Error(
+      `Failed to fetch transcription options (HTTP ${response.status})`,
+    );
+  }
+  return response.json() as Promise<TranscribeOptionsResponse>;
+}
+
 export async function transcribeAudio(
   params: TranscribeParams,
 ): Promise<TranscribeResponse> {
@@ -146,6 +180,33 @@ export async function transcribeAudio(
   }
   if (params.bpm != null) {
     formData.append('bpm', String(params.bpm));
+  }
+  // Advanced overrides: only append the fields actually set, so omitted
+  // values fall back to the server defaults (the backend also treats
+  // empty/whitespace-only fields as unset).
+  if (params.advanced?.use_audio_beat_tracking !== undefined) {
+    formData.append(
+      'use_audio_beat_tracking',
+      String(params.advanced.use_audio_beat_tracking),
+    );
+  }
+  if (params.advanced?.overtone_filter_enabled !== undefined) {
+    formData.append(
+      'overtone_filter_enabled',
+      String(params.advanced.overtone_filter_enabled),
+    );
+  }
+  if (params.advanced?.drop_high_out_of_range_notes !== undefined) {
+    formData.append(
+      'drop_high_out_of_range_notes',
+      String(params.advanced.drop_high_out_of_range_notes),
+    );
+  }
+  if (params.advanced?.max_guitar_fret_audio != null) {
+    formData.append(
+      'max_guitar_fret_audio',
+      String(params.advanced.max_guitar_fret_audio),
+    );
   }
 
   let response: Response;

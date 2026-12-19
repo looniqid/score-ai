@@ -11,17 +11,25 @@ from starlette.concurrency import run_in_threadpool
 from starlette.responses import JSONResponse
 
 from app.config import (
+    GUITAR_FRET_MAX,
+    GUITAR_FRET_MIN,
     get_cors_origins,
+    get_drop_high_out_of_range_notes,
     get_max_audio_duration_s,
+    get_max_guitar_fret_audio,
     get_max_midi_upload_bytes,
     get_max_upload_bytes,
+    get_overtone_filter_enabled,
     get_temp_dir,
+    get_use_audio_beat_tracking,
 )
 from app.schemas import (
     HealthResponse,
     MockScoreResponse,
     TranscribeErrorDetail,
+    TranscribeOptionsResponse,
     TranscribeResponse,
+    TranscriptionAdvancedOptions,
 )
 from app.services.audio_fetcher import (
     AudioFetchError,
@@ -94,6 +102,83 @@ def _error(code: str, message: str) -> dict:
     return TranscribeErrorDetail(code=code, message=message).model_dump()
 
 
+# --- v2 Step 1: advanced transcription option form parsing -------------------
+
+
+_TRUTHY = {"1", "true", "yes", "on"}
+_FALSY = {"0", "false", "no", "off"}
+
+
+def _clean_optional_form(raw: Optional[str]) -> Optional[str]:
+    """Treat omitted, empty, and whitespace-only form fields as unset."""
+    if raw is None:
+        return None
+    stripped = raw.strip()
+    return stripped or None
+
+
+def _parse_optional_bool(
+    raw: Optional[str], *, field: str, code: str
+) -> Optional[bool]:
+    """Parse an optional boolean form field; empty/omitted -> ``None`` (server default)."""
+    cleaned = _clean_optional_form(raw)
+    if cleaned is None:
+        return None
+    lowered = cleaned.lower()
+    if lowered in _TRUTHY:
+        return True
+    if lowered in _FALSY:
+        return False
+    raise HTTPException(
+        status_code=422,
+        detail=_error(
+            code,
+            f"{field} must be a boolean (true/false/1/0/yes/no/on/off).",
+        ),
+    )
+
+
+def _parse_optional_fret(raw: Optional[str]) -> Optional[int]:
+    """Parse the optional max-guitar-fret form field as an int 0-22."""
+    cleaned = _clean_optional_form(raw)
+    if cleaned is None:
+        return None
+    try:
+        value = int(cleaned)
+    except ValueError:
+        raise HTTPException(
+            status_code=422,
+            detail=_error(
+                "invalid_max_guitar_fret_audio",
+                f"max_guitar_fret_audio must be an integer between "
+                f"{GUITAR_FRET_MIN} and {GUITAR_FRET_MAX}.",
+            ),
+        )
+    if not GUITAR_FRET_MIN <= value <= GUITAR_FRET_MAX:
+        raise HTTPException(
+            status_code=422,
+            detail=_error(
+                "invalid_max_guitar_fret_audio",
+                f"max_guitar_fret_audio must be an integer between "
+                f"{GUITAR_FRET_MIN} and {GUITAR_FRET_MAX}.",
+            ),
+        )
+    return value
+
+
+@app.get("/api/transcribe-options", response_model=TranscribeOptionsResponse)
+def get_transcribe_options() -> TranscribeOptionsResponse:
+    """Return the live server defaults for the advanced transcription options."""
+    return TranscribeOptionsResponse(
+        use_audio_beat_tracking=get_use_audio_beat_tracking(),
+        overtone_filter_enabled=get_overtone_filter_enabled(),
+        drop_high_out_of_range_notes=get_drop_high_out_of_range_notes(),
+        max_guitar_fret_audio=get_max_guitar_fret_audio(),
+        guitar_fret_min=GUITAR_FRET_MIN,
+        guitar_fret_max=GUITAR_FRET_MAX,
+    )
+
+
 def _load_midi_upload(midi_path: Path) -> pretty_midi.PrettyMIDI:
     """Parse an uploaded ``.mid``/``.midi`` file, rejecting corrupted input."""
     try:
@@ -115,6 +200,7 @@ def _run_transcription_pipeline(
     instrument: str,
     quantize: str,
     mode: str,
+    advanced: TranscriptionAdvancedOptions,
 ) -> ConversionResult:
     """Synchronous pipeline: fetch -> normalize -> transcribe inside a temp workspace.
 
@@ -123,6 +209,10 @@ def _run_transcription_pipeline(
     straight into the shared converter + validator stage. The
     ``temp_workspace`` context manager removes every intermediate file
     (upload, yt-dlp download, WAV, MIDI) on both success and failure.
+
+    ``advanced`` carries the optional per-request overrides. They only
+    apply to the audio transcription path; the ``.mid``/``.midi`` fast path
+    ignores them and appends a warning whenever any were supplied.
     """
     with temp_workspace(base_dir=get_temp_dir()) as workspace:
         title = Path(upload_filename).stem or "Untitled"
@@ -142,7 +232,7 @@ def _run_transcription_pipeline(
                     f"The MIDI file spans {end_time:.0f}s, exceeding the "
                     f"{max_duration_s:.0f}s limit."
                 )
-            return convert_midi_to_validated_alphatex(
+            result = convert_midi_to_validated_alphatex(
                 midi,
                 bpm=bpm,
                 time_signature=time_signature,
@@ -156,6 +246,27 @@ def _run_transcription_pipeline(
                 # audio path drops overtone artifacts.
                 drop_high_out_of_range=False,
             )
+            supplied_overrides = [
+                field_name
+                for field_name, value in (
+                    ("use_audio_beat_tracking", advanced.use_audio_beat_tracking),
+                    ("overtone_filter_enabled", advanced.overtone_filter_enabled),
+                    (
+                        "drop_high_out_of_range_notes",
+                        advanced.drop_high_out_of_range_notes,
+                    ),
+                    ("max_guitar_fret_audio", advanced.max_guitar_fret_audio),
+                )
+                if value is not None
+            ]
+            if supplied_overrides:
+                result.warnings.append(
+                    "Advanced transcription options ("
+                    + ", ".join(supplied_overrides)
+                    + ") apply to the audio path only and were ignored for "
+                    "this direct .mid/.midi upload."
+                )
+            return result
 
         max_duration_s = get_max_audio_duration_s()
         if upload_bytes:
@@ -176,6 +287,10 @@ def _run_transcription_pipeline(
             quantize=quantize,
             title=title,
             mode=mode,
+            use_audio_beat_tracking=advanced.use_audio_beat_tracking,
+            overtone_filter_enabled=advanced.overtone_filter_enabled,
+            drop_high_out_of_range_notes=advanced.drop_high_out_of_range_notes,
+            max_guitar_fret_audio=advanced.max_guitar_fret_audio,
         )
 
 
@@ -188,6 +303,10 @@ async def transcribe(
     instrument: str = Form("guitar"),
     quantize: str = Form("16th"),
     mode: str = Form("full"),
+    use_audio_beat_tracking: Optional[str] = Form(None),
+    overtone_filter_enabled: Optional[str] = Form(None),
+    drop_high_out_of_range_notes: Optional[str] = Form(None),
+    max_guitar_fret_audio: Optional[str] = Form(None),
 ) -> TranscribeResponse:
     """Transcribe an uploaded audio/MIDI file or a URL into validated alphaTex."""
     has_file = file is not None
@@ -218,6 +337,28 @@ async def transcribe(
             status_code=422,
             detail=_error("invalid_mode", "mode must be 'full' or 'lead'."),
         )
+
+    # Advanced options: omitted / empty / whitespace-only fields mean "use
+    # the server default" (None); malformed non-empty values get structured
+    # 422 errors. The .mid/.midi fast path later ignores valid overrides.
+    advanced = TranscriptionAdvancedOptions(
+        use_audio_beat_tracking=_parse_optional_bool(
+            use_audio_beat_tracking,
+            field="use_audio_beat_tracking",
+            code="invalid_use_audio_beat_tracking",
+        ),
+        overtone_filter_enabled=_parse_optional_bool(
+            overtone_filter_enabled,
+            field="overtone_filter_enabled",
+            code="invalid_overtone_filter_enabled",
+        ),
+        drop_high_out_of_range_notes=_parse_optional_bool(
+            drop_high_out_of_range_notes,
+            field="drop_high_out_of_range_notes",
+            code="invalid_drop_high_out_of_range_notes",
+        ),
+        max_guitar_fret_audio=_parse_optional_fret(max_guitar_fret_audio),
+    )
 
     upload_bytes = b""
     upload_filename = ""
@@ -262,6 +403,7 @@ async def transcribe(
         instrument=instrument,
         quantize=quantize,
         mode=mode,
+        advanced=advanced,
     )
 
     return TranscribeResponse(

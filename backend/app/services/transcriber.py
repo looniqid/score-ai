@@ -134,7 +134,9 @@ _BEAT_TRACK_HOP = 512
 _MIN_BEAT_TRACK_AUDIO_S = 3.0
 
 
-def _extract_beat_times(wav_path: Path | str) -> list[float] | None:
+def _extract_beat_times(
+    wav_path: Path | str, enabled: Optional[bool] = None
+) -> list[float] | None:
     """Extract beat times (seconds) from the audio via lazy librosa.
 
     Runs ``librosa.onset.onset_strength`` + ``librosa.beat.beat_track`` on
@@ -142,16 +144,24 @@ def _extract_beat_times(wav_path: Path | str) -> list[float] | None:
     beat frames to seconds, and sanitizes them (finite, strictly
     increasing, at least 4 beats spanning roughly 3 s of audio) through
     ``_sanitize_beat_times``. Gated by the ``USE_AUDIO_BEAT_TRACKING`` env
-    toggle. Never raises: returns ``None`` when disabled, when librosa is
-    unavailable, when the audio is shorter than
-    ``_MIN_BEAT_TRACK_AUDIO_S``, or when no stable beat grid was found, so
-    the caller can quantize on the fixed tempo grid instead.
+    toggle unless the caller overrides it. Never raises: returns ``None``
+    when disabled, when librosa is unavailable, when the audio is shorter
+    than ``_MIN_BEAT_TRACK_AUDIO_S``, or when no stable beat grid was
+    found, so the caller can quantize on the fixed tempo grid instead.
+
+    Args:
+        wav_path: Path to the normalized mono 22050 Hz WAV.
+        enabled: Optional per-request override. ``None`` (default) follows
+            the ``USE_AUDIO_BEAT_TRACKING`` env setting; ``True``/``False``
+            force the behavior regardless of the environment.
 
     The detected tempo itself is deliberately NOT returned: the converter's
     ``_reconcile_beats`` derives it from the beat intervals and reconciles
     it with the manual/estimated BPM.
     """
-    if not get_use_audio_beat_tracking():
+    if enabled is None:
+        enabled = get_use_audio_beat_tracking()
+    if not enabled:
         return None
     try:
         import librosa
@@ -188,6 +198,10 @@ def transcribe_wav(
     min_note_duration_s: Optional[float] = None,
     use_tuttut: bool = True,
     mode: str = "full",
+    use_audio_beat_tracking: Optional[bool] = None,
+    overtone_filter_enabled: Optional[bool] = None,
+    drop_high_out_of_range_notes: Optional[bool] = None,
+    max_guitar_fret_audio: Optional[int] = None,
 ) -> ConversionResult:
     """Transcribe a mono 22050 Hz WAV into validated alphaTex.
 
@@ -204,6 +218,15 @@ def transcribe_wav(
         use_tuttut: Try tuttut's Viterbi fingering optimization for guitar.
         mode: ``"full"`` multi-voice arrangement or ``"lead"`` single-note
             melody extraction.
+        use_audio_beat_tracking: Per-request override of the
+            ``USE_AUDIO_BEAT_TRACKING`` env toggle (``None`` = env default).
+        overtone_filter_enabled: Per-request override of the
+            ``OVERTONE_FILTER_ENABLED`` env toggle (``None`` = env default).
+        drop_high_out_of_range_notes: Per-request override of the
+            ``DROP_HIGH_OUT_OF_RANGE_NOTES`` env toggle (``None`` = env
+            default).
+        max_guitar_fret_audio: Per-request override of the
+            ``MAX_GUITAR_FRET_AUDIO`` env ceiling (``None`` = env default).
 
     Returns:
         A ``ConversionResult`` whose alphaTex passed the validator. When
@@ -239,8 +262,14 @@ def transcribe_wav(
     debug_path, debug_error = _save_debug_midi(midi_data, title)
 
     # Dynamic quantization grid (Step 3.6): real beat times from the audio.
-    # Extraction never raises; a None result falls back to the fixed grid.
-    beat_times = _extract_beat_times(wav_path)
+    # The request-level override wins over the env toggle; extraction never
+    # raises; a None result falls back to the fixed grid.
+    beat_tracking_enabled = (
+        get_use_audio_beat_tracking()
+        if use_audio_beat_tracking is None
+        else use_audio_beat_tracking
+    )
+    beat_times = _extract_beat_times(wav_path, enabled=beat_tracking_enabled)
 
     result = convert_midi_to_validated_alphatex(
         midi_data,
@@ -252,11 +281,15 @@ def transcribe_wav(
         min_note_duration_s=min_note_duration_s,
         use_tuttut=use_tuttut,
         mode=mode,
+        overtone_filter_enabled=overtone_filter_enabled,
+        drop_high_out_of_range=drop_high_out_of_range_notes,
+        max_fret_audio=max_guitar_fret_audio,
         beat_times=beat_times,
     )
-    if beat_times is None and get_use_audio_beat_tracking():
-        # Beat tracking was enabled but produced no usable grid (short or
-        # silent audio, no stable pulse, or librosa unavailable).
+    if beat_times is None and beat_tracking_enabled:
+        # Beat tracking was enabled (env default or request override) but
+        # produced no usable grid (short or silent audio, no stable pulse,
+        # or librosa unavailable).
         result.warnings.append(
             "Audio beat tracking found no usable beat grid (audio too "
             "short, silent, or no stable beat); quantized on the fixed "

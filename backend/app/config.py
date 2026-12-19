@@ -206,6 +206,13 @@ def get_drop_high_out_of_range_notes() -> bool:
     return raw not in ("0", "false", "no", "off")
 
 
+# Hard bounds for the audio-path guitar fret ceiling (the same bounds the
+# frontend's "Max fret" input is clamped to and ``POST /api/transcribe``
+# validates per-request overrides against).
+GUITAR_FRET_MIN = 0
+GUITAR_FRET_MAX = 22
+
+
 def get_max_guitar_fret_audio() -> int:
     """Maximum normal fret kept on the audio transcription path (env MAX_GUITAR_FRET_AUDIO, default 22).
 
@@ -217,7 +224,10 @@ def get_max_guitar_fret_audio() -> int:
     full 0-22 fret range with octave folding.
     """
     try:
-        return max(0, min(22, int(float(os.getenv("MAX_GUITAR_FRET_AUDIO", "22")))))
+        return max(
+            GUITAR_FRET_MIN,
+            min(GUITAR_FRET_MAX, int(float(os.getenv("MAX_GUITAR_FRET_AUDIO", "22")))),
+        )
     except ValueError:
         return 22
 

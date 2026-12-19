@@ -3,8 +3,10 @@ import { ScoreViewer } from './components/ScoreViewer';
 import { UploadPanel, stripExtension } from './components/UploadPanel';
 import {
   fetchMockScore,
+  fetchTranscribeOptions,
   transcribeAudio,
   type MockScoreResponse,
+  type TranscribeOptionsResponse,
   type TranscribeParams,
 } from './services/api';
 
@@ -35,6 +37,25 @@ export default function App() {
   const [transcribing, setTranscribing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [warnings, setWarnings] = useState<string[]>([]);
+  const [transcribeOptions, setTranscribeOptions] =
+    useState<TranscribeOptionsResponse | null>(null);
+
+  // Fetch the live server defaults for the advanced options once on mount.
+  // Non-fatal: the UploadPanel falls back to its static bounds and
+  // "Server default" labels while this is null (e.g. backend offline).
+  useEffect(() => {
+    let cancelled = false;
+    fetchTranscribeOptions()
+      .then((options) => {
+        if (!cancelled) setTranscribeOptions(options);
+      })
+      .catch(() => {
+        /* options panel falls back to static defaults */
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   const loadSample = useCallback(async () => {
     setLoading(true);
@@ -128,6 +149,7 @@ export default function App() {
         <UploadPanel
           onSubmit={(params) => void handleTranscribe(params)}
           transcribing={transcribing}
+          transcribeOptions={transcribeOptions}
         />
 
         <ScoreViewer
@@ -144,6 +166,10 @@ export default function App() {
             <summary className="cursor-pointer text-sm font-medium text-slate-700">
               Raw alphaTex Source
             </summary>
+            <p className="mt-2 text-xs text-slate-400">
+              Generated source (as returned by the server) — use the score
+              editor above to edit and apply live changes.
+            </p>
             <pre className="mt-3 overflow-x-auto rounded-lg bg-slate-900 p-3 text-xs text-slate-100">
               {score.alphatex}
             </pre>
