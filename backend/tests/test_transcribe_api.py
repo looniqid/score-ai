@@ -144,6 +144,16 @@ def test_invalid_time_signature_maps_to_422(tmp_path: Path, monkeypatch) -> None
     def _raise_value_error(*args, **kwargs):
         raise ValueError("invalid time_signature 'not-a-ts'")
 
+    # Stub ffmpeg + duration probing like _stub_audio_pipeline so the fast
+    # suite never depends on a system ffmpeg binary (503 on bare runners).
+    monkeypatch.setattr(
+        "app.main.normalize_to_wav",
+        lambda input_path, workspace, **kwargs: Path(workspace) / "fake.wav",
+    )
+    monkeypatch.setattr(
+        "app.main.enforce_duration_limit",
+        lambda wav_path, max_duration_s: 1.0,
+    )
     monkeypatch.setattr("app.main.transcribe_wav", _raise_value_error)
     wav = write_wav(tmp_path / "s.wav", duration_s=0.3, frequencies=(440.0,))
     response = client.post(
@@ -155,10 +165,22 @@ def test_invalid_time_signature_maps_to_422(tmp_path: Path, monkeypatch) -> None
     assert response.json()["detail"]["code"] == "invalid_parameter"
 
 
-def test_transcription_internal_failure_returns_500(tmp_path: Path, monkeypatch) -> None:
+def test_transcription_internal_failure_returns_500(
+    tmp_path: Path, monkeypatch
+) -> None:
     def _raise_transcription_error(*args, **kwargs):
         raise TranscriptionError("boom")
 
+    # Stub ffmpeg + duration probing like _stub_audio_pipeline so the fast
+    # suite never depends on a system ffmpeg binary (503 on bare runners).
+    monkeypatch.setattr(
+        "app.main.normalize_to_wav",
+        lambda input_path, workspace, **kwargs: Path(workspace) / "fake.wav",
+    )
+    monkeypatch.setattr(
+        "app.main.enforce_duration_limit",
+        lambda wav_path, max_duration_s: 1.0,
+    )
     monkeypatch.setattr("app.main.transcribe_wav", _raise_transcription_error)
     wav = write_wav(tmp_path / "s.wav", duration_s=0.3, frequencies=(440.0,))
     response = client.post(
