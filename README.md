@@ -1,6 +1,6 @@
 # Score-AI
 
-A local, CPU-first web app for **lightweight single-instrument transcription**: audio (or a Bilibili URL) in, a rendered, playable guitar/piano score out. The whole pipeline runs on your machine — no GPU, no PyTorch, no Demucs.
+A local, CPU-first web app for **lightweight single-instrument transcription**: audio (or a URL) in, a rendered, playable guitar/piano score out. The whole pipeline runs on your machine — no GPU, no PyTorch, no Demucs.
 
 ## Pipeline
 
