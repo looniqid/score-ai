@@ -18,6 +18,20 @@ interface ViewToggles {
 
 const SPEED_OPTIONS = [0.5, 0.75, 1.0, 1.25] as const;
 
+/**
+ * Strip characters that Windows/Unix filesystems reject, tidy whitespace, and
+ * fall back to a generic stem so the download always gets a safe filename.
+ */
+function sanitizeFilename(raw: string): string {
+  const cleaned = raw
+    .replace(/[\\/:*?"<>|]/g, ' ')
+    .replace(/[\u0000-\u001f\u007f]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .replace(/^[. ]+/, '');
+  return cleaned.length > 0 ? cleaned : 'score';
+}
+
 export function ScoreViewer({
   alphatex,
   title,
@@ -146,6 +160,21 @@ export function ScoreViewer({
     api.stop();
   };
 
+  // Client-side UTF-8 .alphatex download — no backend endpoint needed.
+  const handleDownloadAlphatex = () => {
+    const content = alphatex.trim();
+    if (!content) return;
+    const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const anchor = document.createElement('a');
+    anchor.href = url;
+    anchor.download = `${sanitizeFilename(title ?? '')}.alphatex`;
+    document.body.appendChild(anchor);
+    anchor.click();
+    anchor.remove();
+    URL.revokeObjectURL(url);
+  };
+
   return (
     <section className="rounded-xl border border-slate-200 bg-white shadow-sm">
       {/* Toolbar */}
@@ -167,6 +196,16 @@ export function ScoreViewer({
             className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm font-medium text-slate-700 transition hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50"
           >
             Stop
+          </button>
+
+          <button
+            type="button"
+            onClick={handleDownloadAlphatex}
+            disabled={!alphatex.trim()}
+            title="Download the current score as a .alphatex text file"
+            className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm font-medium text-slate-700 transition hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            Download .alphatex
           </button>
 
           <label className="ml-2 flex items-center gap-1.5 text-sm text-slate-600">

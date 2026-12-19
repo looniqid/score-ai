@@ -11,6 +11,10 @@ export default defineConfig({
       '/api': {
         target: 'http://127.0.0.1:8000',
         changeOrigin: true,
+        // CPU ONNX transcription of longer clips can take minutes; keep the
+        // dev proxy from dropping the socket while the backend works.
+        timeout: 600_000,
+        proxyTimeout: 600_000,
       },
     },
   },
