@@ -351,6 +351,7 @@ def convert_midi_to_validated_alphatex(
     drop_high_out_of_range: Optional[bool] = None,
     max_fret_audio: Optional[int] = None,
     beat_times: Optional[Sequence[float]] = None,
+    skip_cleanup: bool = False,
 ) -> ConversionResult:
     """Convert a PrettyMIDI object (or ``.mid`` path) into validated alphaTex.
 
@@ -389,6 +390,12 @@ def convert_midi_to_validated_alphatex(
             keeps the exact manual ``bpm`` whenever it reconciles. The
             direct ``.mid``/``.midi`` upload path never passes this and
             keeps the fixed grid.
+        skip_cleanup: Bypass every destructive pre-quantization denoising
+            stage so the input notes are the source of truth (v3.1 piano
+            roll re-entry, ``POST /api/notes-to-alphatex``). The audio
+            transcription path never sets this. The returned
+            ``ConversionResult.notes`` then contains the input notes
+            unchanged.
 
     Raises:
         ValueError: For invalid caller-supplied parameters (mapped to 422).
@@ -443,6 +450,7 @@ def convert_midi_to_validated_alphatex(
             max_fret_audio=apply_max_fret_audio,
             drop_high_out_of_range=apply_drop_high,
             beat_times=list(beat_times) if beat_times is not None else None,
+            skip_cleanup=skip_cleanup,
         )
     except ValueError:
         # Invalid caller-supplied parameters (bpm, time signature, ...).

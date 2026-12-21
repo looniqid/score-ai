@@ -1,5 +1,13 @@
 import { useEffect, useRef, useState, type KeyboardEvent } from 'react';
 import * as alphaTab from '@coderline/alphatab';
+import {
+  CAPO_MAX,
+  extractTexCapo,
+  extractTexTitle,
+  sanitizeScoreTitle,
+  upsertCapoDirective,
+  upsertTitleDirective,
+} from '../utils/texHeaders';
 
 interface ScoreViewerProps {
   alphatex: string;
@@ -12,6 +20,16 @@ interface ScoreViewerProps {
   persistenceEnabled?: boolean;
   /** Notifies App when a stored draft was restored (badge / raw source). */
   onDraftRestored?: (info: { generatedTex: string; title: string }) => void;
+  /** Notifies App of capo commits so piano-roll re-application preserves it. */
+  onCapoChange?: (capo: number) => void;
+  /** Notifies App of title commits so piano-roll re-application preserves it. */
+  onTitleChange?: (title: string) => void;
+  /**
+   * True while another view (the v3.1 Piano Roll) is showing: the component
+   * stays mounted but hidden. Playback is paused on hide, and a defensive
+   * re-render is triggered when it becomes visible again.
+   */
+  hidden?: boolean;
 }
 
 interface ViewToggles {
@@ -118,123 +136,20 @@ function sanitizeFilename(raw: string): string {
  * Extract the score title from an alphaTex `\title "..."` header (first
  * match, no escaped quotes per the project's sanitizer). Returns `null`
  * when the applied tex has no usable title.
+ * Moved to `../utils/texHeaders.ts` (v3.1) and re-imported above.
  */
-function extractTexTitle(tex: string): string | null {
-  const match = tex.match(/^\\title\s+"([^"\r\n]*)"/m);
-  const value = match?.[1]?.trim();
-  return value ? value : null;
-}
-
-const TITLE_MAX_LEN = 100;
-
-/**
- * Sanitize a user-typed score title exactly like the backend's
- * `sanitize_title`: strip control characters, neutralize `\` and `"` (the
- * validator's title regex `^"([^"]*)"$` allows no escaped quotes), collapse
- * whitespace, truncate, and fall back to "Untitled".
- */
-function sanitizeScoreTitle(raw: string): string {
-  const cleaned = raw
-    .replace(/[\u0000-\u001f\u007f]/g, ' ')
-    .replace(/\\/g, ' ')
-    .replace(/"/g, "'")
-    .replace(/\s+/g, ' ')
-    .trim()
-    .slice(0, TITLE_MAX_LEN);
-  return cleaned.length > 0 ? cleaned : 'Untitled';
-}
 
 /**
  * Replace the first `\title "..."` directive in `tex` with `title`, or
- * insert one as the new first line when none exists (meta tag order is
- * free for both the deterministic validator and alphaTab's parser).
- * Defensive details: empty/whitespace-only `tex` is returned unchanged,
- * the replacement is produced by a replacer function so titles containing
- * `$` (`$&`, `$'`, `$$`) are never interpreted as JS regex replacement
- * patterns, and the match tolerates trailing spaces/CR so CRLF-formatted
- * sources round-trip cleanly.
+ * insert one as the new first line when none exists. Moved to
+ * `../utils/texHeaders.ts` (v3.1) and re-imported above.
  */
-function upsertTitleDirective(tex: string, title: string): string {
-  if (!tex.trim()) return tex;
-  const directive = `\\title "${title}"`;
-  const existing = /^\\title\s+"[^"\r\n]*"[ \t]*\r?$/m;
-  if (existing.test(tex)) {
-    return tex.replace(existing, () => directive);
-  }
-  return `${directive}\n${tex}`;
-}
 
 // --- \capo directive (capo selector) -----------------------------------------
+// The title/capo header helpers moved to `../utils/texHeaders.ts` (v3.1)
+// and are re-imported above so App.tsx shares the exact same upsert
+// semantics when applying piano-roll regenerated tex.
 
-const CAPO_MAX = 12;
-
-/**
- * One full `\capo N` header line. Group 1 captures the fret digits, group 2
- * the optional trailing CR, so CRLF-formatted sources round-trip cleanly.
- */
-const CAPO_LINE_RE = /^\\capo[ \t]+(\d+)[ \t]*(\r?)$/m;
-
-/**
- * Extract the capo fret from an alphaTex `\capo N` header (first match),
- * clamped to 0..12. Anything malformed reads as 0 (no capo).
- */
-function extractTexCapo(tex: string): number {
-  const match = tex.match(CAPO_LINE_RE);
-  const value = match ? Number(match[1]) : 0;
-  if (!Number.isFinite(value)) return 0;
-  return Math.max(0, Math.min(CAPO_MAX, Math.floor(value)));
-}
-
-/** The source's dominant line ending (CRLF when any CRLF pair exists). */
-function detectLineEnding(tex: string): string {
-  return tex.includes('\r\n') ? '\r\n' : '\n';
-}
-
-/**
- * Remove the `\capo` line together with its own trailing line break only —
- * the previous line's newline is never touched, and a `\capo` on the last
- * line without a trailing newline leaves no stray blank line.
- */
-function removeCapoLine(tex: string): string {
-  const match = tex.match(CAPO_LINE_RE);
-  if (!match || match.index === undefined) return tex;
-  let end = match.index + match[0].length;
-  if (tex[end] === '\r') end += 1;
-  if (tex[end] === '\n') end += 1;
-  return tex.slice(0, match.index) + tex.slice(end);
-}
-
-/**
- * Upsert `\capo N` into the tex, mirroring upsertTitleDirective: empty tex is
- * returned unchanged, an existing line is replaced via a replacer function
- * (so `$`-sequences in the tex are never interpreted as replacement
- * patterns) that re-appends the captured trailing CR so CRLF line endings
- * survive the replace, and capo 0 removes the directive entirely. A new
- * line is inserted with the source's dominant line ending (CRLF vs LF)
- * right after the `\title` line when present (meta tag order is free for
- * both the deterministic validator and alphaTab's parser), else as the new
- * first line.
- */
-function upsertCapoDirective(tex: string, capo: number): string {
-  if (!tex.trim()) return tex;
-  if (capo <= 0) return removeCapoLine(tex);
-  const directive = `\\capo ${capo}`;
-  if (CAPO_LINE_RE.test(tex)) {
-    return tex.replace(
-      CAPO_LINE_RE,
-      (_full: string, _digits: string, cr: string) => directive + cr,
-    );
-  }
-  const eol = detectLineEnding(tex);
-  const titleMatch = tex.match(/^\\title\s+"[^"\r\n]*"[ \t]*\r?$/m);
-  if (titleMatch && titleMatch.index !== undefined) {
-    let end = titleMatch.index + titleMatch[0].length;
-    if (tex[end] === '\r') end += 1;
-    if (tex[end] === '\n') end += 1;
-    return `${tex.slice(0, end)}${directive}${eol}${tex.slice(end)}`;
-  }
-  return `${directive}${eol}${tex}`;
-}
 
 export function ScoreViewer({
   alphatex,
@@ -245,6 +160,9 @@ export function ScoreViewer({
   loading = false,
   persistenceEnabled = false,
   onDraftRestored,
+  onCapoChange,
+  onTitleChange,
+  hidden = false,
 }: ScoreViewerProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const apiRef = useRef<alphaTab.AlphaTabApi | null>(null);
@@ -481,6 +399,27 @@ export function ScoreViewer({
   useEffect(() => {
     const api = apiRef.current;
     if (!api) return;
+    if (hidden) {
+      // The Piano Roll tab took over: pause any running playback so audio
+      // does not keep playing behind the hidden score.
+      try {
+        api.stop();
+      } catch {
+        /* player not initialized yet: nothing to stop */
+      }
+      return;
+    }
+    // Returning from a hidden tab: display:none preserved the rendered SVG
+    // and its dimensions, so this defensive re-render is a cheap no-op when
+    // nothing changed (and a real relayout if the browser reflowed).
+    if (api.score) {
+      api.render();
+    }
+  }, [hidden]);
+
+  useEffect(() => {
+    const api = apiRef.current;
+    if (!api) return;
     api.playbackSpeed = playbackSpeed;
   }, [playbackSpeed]);
 
@@ -586,6 +525,10 @@ export function ScoreViewer({
     if (!alphatex.trim()) protectRestoredRef.current = true;
     setGeneratedTex(payload.generatedTex);
     applyTexNow(payload.appliedTex, { draftOverride: payload.draft });
+    // Sync App's title/capo mirrors from the restored applied tex so a
+    // subsequent piano-roll re-application preserves both.
+    onTitleChange?.(payload.title);
+    onCapoChange?.(extractTexCapo(payload.appliedTex));
     onDraftRestored?.({
       generatedTex: payload.generatedTex,
       title: payload.title,
@@ -614,6 +557,9 @@ export function ScoreViewer({
     if (!baseTex.trim()) return;
     if (capo === extractTexCapo(baseTex)) return;
     const newTex = upsertCapoDirective(baseTex, capo);
+    // Keep App's mirror in sync so a piano-roll re-application bakes the
+    // live capo into the regenerated tex.
+    onCapoChange?.(capo);
     if (draft !== appliedTex) {
       setDraft(newTex);
       return;
@@ -644,6 +590,9 @@ export function ScoreViewer({
     // draft properly — and so an unchanged title is a strict no-op.
     if (clean === extractTexTitle(baseTex)) return;
     const newTex = upsertTitleDirective(baseTex, clean);
+    // Keep App's mirror in sync so a piano-roll re-application keeps the
+    // current score title.
+    onTitleChange?.(clean);
     if (draft !== appliedTex) {
       // Stage the rename into the dirty draft; it is applied together with
       // the user's edits via the Apply button.

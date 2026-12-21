@@ -6,7 +6,8 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc -b && vite build",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "test:helpers": "tsc src/utils/pianoRollMath.ts --outDir .tmp-helpers --module esnext --target es2022 --skipLibCheck && node --test tests/"
   },
   "dependencies": {
     "@coderline/alphatab": "^1.4.0",

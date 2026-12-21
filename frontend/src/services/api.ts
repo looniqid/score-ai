@@ -76,6 +76,15 @@ export interface TranscribeOptionsResponse {
   transcription_presets: TranscribePresetInfo[];
 }
 
+export interface TranscribeNote {
+  /** Stable frontend key (server-assigned "n0", "n1", ... when omitted). */
+  id?: string | null;
+  pitch: number;
+  start_s: number;
+  end_s: number;
+  velocity: number;
+}
+
 export interface TranscribeResponse {
   job_id: string;
   bpm: number;
@@ -83,6 +92,110 @@ export interface TranscribeResponse {
   instrument: string;
   alphatex: string;
   warnings: string[];
+  /** v3.1: post-filter / pre-quantized notes feeding the piano roll. */
+  notes: TranscribeNote[];
+  /** v3.1: latest note end in seconds (0 when there are no notes). */
+  duration_s: number;
+}
+
+// --- v3.1: piano-roll note re-entry client -----------------------------------
+
+export interface NotesToAlphatexParams {
+  title: string;
+  tempo_bpm: number | null;
+  time_signature: string;
+  instrument: TranscribeInstrument;
+  quantize: TranscribeQuantize;
+  mode: TranscribeMode;
+  /** Default true (backend): edited notes are the source of truth. */
+  skip_cleanup?: boolean;
+  notes: TranscribeNote[];
+}
+
+export interface NotesToAlphatexResponse {
+  alphatex: string;
+  bpm: number;
+  time_signature: string;
+  instrument: string;
+  warnings: string[];
+}
+
+export interface NotesToMidiParams {
+  title: string;
+  tempo_bpm: number | null;
+  instrument: TranscribeInstrument;
+  notes: TranscribeNote[];
+}
+
+/**
+ * POST /api/notes-to-alphatex: convert edited piano-roll notes into
+ * validated alphaTex (converter stage only — no basic-pitch, no ffmpeg).
+ */
+export async function notesToAlphatex(
+  params: NotesToAlphatexParams,
+): Promise<NotesToAlphatexResponse> {
+  let response: Response;
+  try {
+    response = await fetch('/api/notes-to-alphatex', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        title: params.title,
+        tempo_bpm: params.tempo_bpm,
+        time_signature: params.time_signature,
+        instrument: params.instrument,
+        quantize: params.quantize,
+        mode: params.mode,
+        skip_cleanup: params.skip_cleanup ?? true,
+        notes: params.notes,
+      }),
+    });
+  } catch {
+    throw new Error(
+      'Could not reach the backend. Make sure uvicorn is running on port 8000.',
+    );
+  }
+  const payload = await readJsonBody(response);
+  if (!response.ok) {
+    const fallback =
+      response.status === 502 || response.status === 504
+        ? `Backend unreachable or timed out (HTTP ${response.status}). Make sure uvicorn is running on port 8000.`
+        : `Applying piano-roll edits failed (HTTP ${response.status})`;
+    throw new Error(extractApiErrorMessage(payload, fallback));
+  }
+  return payload as NotesToAlphatexResponse;
+}
+
+/**
+ * POST /api/notes-to-midi: server-side velocity-preserving .mid export of
+ * the edited note list (alphaTex encodes no velocities).
+ */
+export async function exportNotesToMidi(
+  params: NotesToMidiParams,
+): Promise<Blob> {
+  let response: Response;
+  try {
+    response = await fetch('/api/notes-to-midi', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        title: params.title,
+        tempo_bpm: params.tempo_bpm,
+        instrument: params.instrument,
+        notes: params.notes,
+      }),
+    });
+  } catch {
+    throw new Error(
+      'Could not reach the backend. Make sure uvicorn is running on port 8000.',
+    );
+  }
+  if (!response.ok) {
+    const payload = await readJsonBody(response);
+    const fallback = `MIDI export failed (HTTP ${response.status})`;
+    throw new Error(extractApiErrorMessage(payload, fallback));
+  }
+  return response.blob();
 }
 
 interface ApiErrorPayload {

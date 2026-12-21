@@ -86,6 +86,10 @@ GUITAR_OPEN_STRINGS = {1: 64, 2: 59, 3: 55, 4: 50, 5: 45, 6: 40}
 MIN_GUITAR_PITCH = GUITAR_OPEN_STRINGS[6]
 MAX_GUITAR_PITCH = GUITAR_OPEN_STRINGS[1] + MAX_FRET
 DEFAULT_BPM = 120
+# Supported tempo bounds (v3.1: shared with the API layer's request
+# validation so /api/notes-to-* and the converter can never disagree).
+MIN_BPM = 20
+MAX_BPM = 400
 PITCH_NAMES = ("c", "c#", "d", "d#", "e", "f", "f#", "g", "g#", "a", "a#", "b")
 _DOTS_SUFFIX = ("", "{d}", "{dd}")
 # Re-fingered notes (avoiding a still-sounding held note) never exceed this
@@ -147,12 +151,36 @@ _MAX_CARRIED_TIES = 3
 
 
 @dataclass
+class TranscribedNote:
+    """A cleaned, pre-quantization note extracted from the source MIDI.
+
+    The v3.1 piano-roll cutpoint: ``convert_midi_to_alphatex`` records the
+    note list exactly as it enters tempo estimation and quantization (after
+    the denoising stages, before any grid snapping), so the frontend editor
+    and ``POST /api/notes-to-alphatex`` round-trip the same objects without
+    re-filtering them.
+    """
+
+    start_s: float
+    end_s: float
+    pitch: int
+    velocity: int
+
+
+@dataclass
 class ConversionResult:
-    """Result of a MIDI -> alphaTex conversion."""
+    """Result of a MIDI -> alphaTex conversion.
+
+    ``notes`` (v3.1) is the post-filter / pre-quantization note list captured
+    at the piano-roll cutpoint, and ``duration_s`` is the latest note end in
+    seconds (0.0 when there are no notes).
+    """
 
     alphatex: str
     warnings: list[str] = field(default_factory=list)
     bpm: int = DEFAULT_BPM
+    notes: list[TranscribedNote] = field(default_factory=list)
+    duration_s: float = 0.0
 
 
 @dataclass
@@ -245,6 +273,7 @@ def convert_midi_to_alphatex(
     max_fret_audio: int | None = None,
     drop_high_out_of_range: bool = False,
     beat_times: list[float] | None = None,
+    skip_cleanup: bool = False,
 ) -> ConversionResult:
     """Convert a (transcribed) MIDI into a validated alphaTex document.
 
@@ -314,9 +343,21 @@ def convert_midi_to_alphatex(
             whenever it reconciles (the rounded median BPM of the active
             grid otherwise). Degenerate or unreconcilable grids fall back
             to the fixed grid with a warning.
+        skip_cleanup: Skip every destructive pre-quantization denoising
+            stage (ghost-note duration filter, weak-velocity filter,
+            same-pitch fragment merge, audio fret ceiling, overtone
+            suppression, and lead-melody extraction) and treat the input
+            notes as the source of truth. Used by the v3.1 piano-roll
+            re-entry path (``POST /api/notes-to-alphatex``) so manually
+            edited notes -- including quiet or very short hand-added ones --
+            are never silently re-filtered. Tempo estimation, quantization,
+            guitar pitch clamping, chord sanity, fret-aware alignment, and
+            validation still run.
 
     Returns:
-        A ``ConversionResult`` with the alphaTex source and human readable warnings.
+        A ``ConversionResult`` with the alphaTex source, human readable
+        warnings, the resolved BPM, and (v3.1) the post-filter /
+        pre-quantization note list plus its total duration in seconds.
 
     Raises:
         ValueError: For invalid arguments.
@@ -339,47 +380,60 @@ def convert_midi_to_alphatex(
 
     # --- note clean-up (ghosts, weak overtones, fragmented repeats) --------
     notes = _collect_notes(pm, warnings)
-    kept_notes = [n for n in notes if n.end - n.start >= min_note_duration_s]
-    ghost_count = len(notes) - len(kept_notes)
-    if ghost_count:
-        warnings.append(
-            f"Removed {ghost_count} ghost notes shorter than {min_note_duration_s}s."
-        )
-    if min_note_velocity > 0:
-        strong_notes = [n for n in kept_notes if n.velocity >= min_note_velocity]
-        weak_count = len(kept_notes) - len(strong_notes)
-        if weak_count:
-            warnings.append(f"Removed {weak_count} notes with velocity below {min_note_velocity}.")
-        kept_notes = strong_notes
-    merged_notes = _merge_same_pitch_notes(kept_notes, same_pitch_merge_gap_s)
-    merge_count = len(kept_notes) - len(merged_notes)
-    if merge_count > 0:
-        warnings.append(
-            f"Merged {merge_count} same-pitch note fragments with gaps "
-            f"under {same_pitch_merge_gap_s}s."
-        )
+    if skip_cleanup:
+        # v3.1 piano-roll re-entry (POST /api/notes-to-alphatex): the edited
+        # notes are the source of truth, so every destructive
+        # pre-quantization filter is bypassed -- ghost duration, weak
+        # velocity, same-pitch fragment merge, the audio fret ceiling,
+        # overtone suppression, and lead-melody extraction. A user-added
+        # quiet/short note must survive verbatim (no silent double
+        # filtering); tempo estimation, quantization, clamping, chord
+        # sanity, fret-aware alignment, and validation all still run.
+        merged_notes = notes
+    else:
+        kept_notes = [n for n in notes if n.end - n.start >= min_note_duration_s]
+        ghost_count = len(notes) - len(kept_notes)
+        if ghost_count:
+            warnings.append(
+                f"Removed {ghost_count} ghost notes shorter than {min_note_duration_s}s."
+            )
+        if min_note_velocity > 0:
+            strong_notes = [n for n in kept_notes if n.velocity >= min_note_velocity]
+            weak_count = len(kept_notes) - len(strong_notes)
+            if weak_count:
+                warnings.append(
+                    f"Removed {weak_count} notes with velocity below {min_note_velocity}."
+                )
+            kept_notes = strong_notes
+        merged_notes = _merge_same_pitch_notes(kept_notes, same_pitch_merge_gap_s)
+        merge_count = len(kept_notes) - len(merged_notes)
+        if merge_count > 0:
+            warnings.append(
+                f"Merged {merge_count} same-pitch note fragments with gaps "
+                f"under {same_pitch_merge_gap_s}s."
+            )
 
-    # --- audio-path upper fret ceiling (MAX_GUITAR_FRET_AUDIO) --------------
-    if max_fret_audio is not None and instrument == "guitar":
-        merged_notes = _drop_above_audio_fret_ceiling(
-            merged_notes, max_fret_audio, warnings
-        )
+        # --- audio-path upper fret ceiling (MAX_GUITAR_FRET_AUDIO) ----------
+        if max_fret_audio is not None and instrument == "guitar":
+            merged_notes = _drop_above_audio_fret_ceiling(
+                merged_notes, max_fret_audio, warnings
+            )
 
-    # --- harmonic overtone suppression (pre-quantization, Step 3.4) ---------
-    if overtone_filter_enabled:
-        merged_notes = _suppress_overtones(
-            merged_notes,
-            overtone_onset_window_s,
-            overtone_velocity_ratio,
-            overtone_sustain_velocity_ratio,
-            warnings,
-        )
+        # --- harmonic overtone suppression (pre-quantization, Step 3.4) -----
+        if overtone_filter_enabled:
+            merged_notes = _suppress_overtones(
+                merged_notes,
+                overtone_onset_window_s,
+                overtone_velocity_ratio,
+                overtone_sustain_velocity_ratio,
+                warnings,
+            )
 
-    # --- lead melody extraction (Step 3.4) ----------------------------------
-    if mode == "lead":
-        merged_notes = _extract_lead_melody(
-            merged_notes, warnings, lead_cluster_window_s
-        )
+        # --- lead melody extraction (Step 3.4) ------------------------------
+        if mode == "lead":
+            merged_notes = _extract_lead_melody(
+                merged_notes, warnings, lead_cluster_window_s
+            )
 
     # --- tempo --------------------------------------------------------------
     # Beat-synchronous quantization (Step 3.6): when real ``beat_times`` are
@@ -413,8 +467,11 @@ def convert_midi_to_alphatex(
         else:
             resolved_bpm = _estimate_bpm(pm, warnings)
             offset_s = 0.0
-    if not 20 <= resolved_bpm <= 400:
-        raise ValueError(f"bpm {resolved_bpm} is outside the supported range 20-400")
+    if not MIN_BPM <= resolved_bpm <= MAX_BPM:
+        raise ValueError(
+            f"bpm {resolved_bpm} is outside the supported range "
+            f"{MIN_BPM}-{MAX_BPM}"
+        )
 
     # --- quantization + guitar chord sanity ---------------------------------
     events = _quantize_events(
@@ -537,7 +594,20 @@ def convert_midi_to_alphatex(
         "."
     )
     body = " |\n".join(measures)
-    return ConversionResult(alphatex=f"{header}\n{body}", warnings=warnings, bpm=resolved_bpm)
+    return ConversionResult(
+        alphatex=f"{header}\n{body}",
+        warnings=warnings,
+        bpm=resolved_bpm,
+        # v3.1 piano-roll cutpoint: the note list exactly as it entered
+        # tempo estimation / quantization (pre-quantization, in seconds).
+        notes=[
+            TranscribedNote(
+                start_s=n.start, end_s=n.end, pitch=n.pitch, velocity=n.velocity
+            )
+            for n in merged_notes
+        ],
+        duration_s=max((n.end for n in merged_notes), default=0.0),
+    )
 
 
 def _parse_time_signature(time_signature: str) -> tuple[int, int]:

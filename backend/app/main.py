@@ -1,11 +1,13 @@
 """FastAPI entry point for Score-AI (Step 1 + Step 3.1: transcription)."""
 
+import io
+import re
 import uuid
 from pathlib import Path
-from typing import Optional
+from typing import Optional, Sequence
 
 import pretty_midi
-from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Request, Response, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from starlette.concurrency import run_in_threadpool
 from starlette.responses import JSONResponse
@@ -28,8 +30,12 @@ from app.config import (
 from app.schemas import (
     HealthResponse,
     MockScoreResponse,
+    NotesToAlphatexRequest,
+    NotesToAlphatexResponse,
+    NotesToMidiRequest,
     TranscribeBackendInfo,
     TranscribeErrorDetail,
+    TranscribeNote,
     TranscribeOptionsResponse,
     TranscribePresetInfo,
     TranscribeResponse,
@@ -47,7 +53,14 @@ from app.services.audio_fetcher import (
     normalize_to_wav,
     save_upload,
 )
-from app.services.midi_to_alphatex import ConversionResult
+from app.services.midi_to_alphatex import (
+    ConversionResult,
+    DEFAULT_BPM,
+    GUITAR_PROGRAM,
+    MAX_BPM,
+    MIN_BPM,
+    PIANO_PROGRAM,
+)
 from app.services.transcriber import (
     TranscriptionError,
     convert_midi_to_validated_alphatex,
@@ -499,6 +512,211 @@ async def transcribe(
         instrument=instrument,
         alphatex=result.alphatex,
         warnings=result.warnings,
+        # v3.1 piano roll: the post-filter / pre-quantization note list
+        # (cutpoint captured inside the converter) plus its total duration.
+        notes=[
+            TranscribeNote(
+                id=f"n{i}",
+                pitch=note.pitch,
+                start_s=note.start_s,
+                end_s=note.end_s,
+                velocity=note.velocity,
+            )
+            for i, note in enumerate(result.notes)
+        ],
+        duration_s=result.duration_s,
+    )
+
+
+# --- v3.1 Step 1: piano-roll note re-entry endpoints ------------------------
+
+
+_MAX_NOTES_PER_REQUEST = 5000
+_MIDI_FILENAME_UNSAFE_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+
+
+def _notes_to_pretty_midi(
+    notes: Sequence[TranscribeNote],
+    *,
+    instrument: str,
+    tempo_bpm: Optional[int],
+) -> pretty_midi.PrettyMIDI:
+    """Build an in-memory single-instrument PrettyMIDI from edited notes.
+
+    No temp files, no ffmpeg, no basic-pitch: the edited notes are already
+    the source of truth, so this only reconstructs the MIDI container the
+    converter stage expects (guitar program 25 / piano program 1, exact
+    per-note velocities preserved).
+    """
+    initial_tempo = (
+        tempo_bpm
+        if tempo_bpm is not None and MIN_BPM <= tempo_bpm <= MAX_BPM
+        else DEFAULT_BPM
+    )
+    pm = pretty_midi.PrettyMIDI(resolution=480, initial_tempo=initial_tempo)
+    program = GUITAR_PROGRAM if instrument == "guitar" else PIANO_PROGRAM
+    inst = pretty_midi.Instrument(program=program)
+    for note in notes:
+        inst.notes.append(
+            pretty_midi.Note(
+                velocity=int(note.velocity),
+                pitch=int(note.pitch),
+                start=float(note.start_s),
+                end=float(note.end_s),
+            )
+        )
+    pm.instruments.append(inst)
+    return pm
+
+
+def _validate_notes_request(
+    notes: Sequence[TranscribeNote], tempo_bpm: Optional[int]
+) -> None:
+    """Shared request-level guards for the v3.1 note re-entry endpoints."""
+    if tempo_bpm is not None and not MIN_BPM <= tempo_bpm <= MAX_BPM:
+        raise HTTPException(
+            status_code=422,
+            detail=_error(
+                "invalid_bpm",
+                f"tempo_bpm must be between {MIN_BPM} and {MAX_BPM}.",
+            ),
+        )
+    if not notes:
+        # Reject BEFORE max(end_s) / min(start_s) would raise on an empty
+        # sequence; both note re-entry endpoints share this guard.
+        raise HTTPException(
+            status_code=422,
+            detail=_error(
+                "empty_notes", "notes must contain at least one note."
+            ),
+        )
+    if len(notes) > _MAX_NOTES_PER_REQUEST:
+        raise HTTPException(
+            status_code=422,
+            detail=_error(
+                "too_many_notes",
+                f"notes exceeds the {_MAX_NOTES_PER_REQUEST}-note limit.",
+            ),
+        )
+    span_s = max(n.end_s for n in notes) - min(n.start_s for n in notes)
+    max_duration_s = get_max_audio_duration_s()
+    if span_s > max_duration_s:
+        raise HTTPException(
+            status_code=422,
+            detail=_error(
+                "notes_span_too_long",
+                f"The notes span {span_s:.0f}s, exceeding the "
+                f"{max_duration_s:.0f}s limit.",
+            ),
+        )
+
+
+@app.post("/api/notes-to-alphatex", response_model=NotesToAlphatexResponse)
+async def notes_to_alphatex(
+    request: NotesToAlphatexRequest,
+) -> NotesToAlphatexResponse:
+    """Convert edited piano-roll notes into validated alphaTex.
+
+    Re-runs the converter stage (tempo resolution, quantization, guitar
+    clamping, fret-aware alignment, segmentation, validation) directly on an
+    in-memory ``PrettyMIDI`` built from the edited notes -- basic-pitch and
+    ffmpeg are never involved. With the default ``skip_cleanup=True`` the
+    note list is the source of truth (no ghost / velocity / merge /
+    overtone / lead re-filtering), so a hand-added quiet or very short note
+    survives verbatim; pass ``skip_cleanup=False`` to opt back into the
+    standard denoising.
+    """
+    if request.instrument not in ("guitar", "piano"):
+        raise HTTPException(
+            status_code=422,
+            detail=_error(
+                "invalid_instrument", "instrument must be 'guitar' or 'piano'."
+            ),
+        )
+    if request.quantize not in ("8th", "16th"):
+        raise HTTPException(
+            status_code=422,
+            detail=_error("invalid_quantize", "quantize must be '8th' or '16th'."),
+        )
+    if request.mode not in ("full", "lead"):
+        raise HTTPException(
+            status_code=422,
+            detail=_error("invalid_mode", "mode must be 'full' or 'lead'."),
+        )
+    _validate_notes_request(request.notes, request.tempo_bpm)
+
+    def _convert() -> ConversionResult:
+        midi = _notes_to_pretty_midi(
+            request.notes,
+            instrument=request.instrument,
+            tempo_bpm=request.tempo_bpm,
+        )
+        return convert_midi_to_validated_alphatex(
+            midi,
+            bpm=request.tempo_bpm,
+            time_signature=request.time_signature,
+            instrument=request.instrument,
+            quantize=request.quantize,
+            title=request.title,
+            mode=request.mode,
+            # Pinned exactly like the direct .mid upload fast path, so env
+            # toggles can never re-filter the edited notes.
+            overtone_filter_enabled=False,
+            drop_high_out_of_range=False,
+            skip_cleanup=request.skip_cleanup,
+        )
+
+    result = await run_in_threadpool(_convert)
+    return NotesToAlphatexResponse(
+        alphatex=result.alphatex,
+        bpm=result.bpm,
+        time_signature=request.time_signature,
+        instrument=request.instrument,
+        warnings=result.warnings,
+    )
+
+
+@app.post("/api/notes-to-midi")
+async def notes_to_midi(request: NotesToMidiRequest) -> Response:
+    """Export the edited piano-roll notes as a velocity-preserving ``.mid``.
+
+    Clearly separated from alphaTab's client-side default-velocity ``.mid``
+    export: the Standard MIDI File is rebuilt server-side with the exact
+    per-note velocities of the edited note list (alphaTex encodes none).
+    """
+    if request.instrument not in ("guitar", "piano"):
+        raise HTTPException(
+            status_code=422,
+            detail=_error(
+                "invalid_instrument", "instrument must be 'guitar' or 'piano'."
+            ),
+        )
+    _validate_notes_request(request.notes, request.tempo_bpm)
+
+    def _render() -> bytes:
+        midi = _notes_to_pretty_midi(
+            request.notes,
+            instrument=request.instrument,
+            tempo_bpm=request.tempo_bpm,
+        )
+        buffer = io.BytesIO()
+        midi.write(buffer)
+        return buffer.getvalue()
+
+    data = await run_in_threadpool(_render)
+    # ASCII-safe download stem: strip filesystem-unsafe characters, keep only
+    # printable ASCII (non-ASCII titles fall back to a generic name so the
+    # Content-Disposition header never carries raw bytes).
+    stem = _MIDI_FILENAME_UNSAFE_RE.sub("_", request.title or "")
+    stem = "".join(ch for ch in stem if ch.isascii() and ch.isprintable())
+    stem = stem.strip("._ ")
+    filename = stem or "score"
+    return Response(
+        content=data,
+        media_type="audio/midi",
+        headers={
+            "Content-Disposition": f'attachment; filename="{filename}.mid"',
+        },
     )
 
 
