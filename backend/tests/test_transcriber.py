@@ -698,3 +698,24 @@ def test_transcribe_wav_unknown_backend_raises_value_error(
     _stub_basic_pitch(monkeypatch)
     with pytest.raises(ValueError, match="neural_db"):
         transcribe_wav(sine_wav, instrument="piano", transcription_backend="neural_db")
+
+
+def test_transcribe_wav_rejects_invalid_arrangement_mode(
+    monkeypatch: pytest.MonkeyPatch, sine_wav: Path
+) -> None:
+    # A typo'd ARRANGEMENT_MODE env value (or request override) fails
+    # loudly with ValueError (mapped to 422 by the API layer), matching
+    # the TRANSCRIPTION_BACKEND/PRESET convention -- never silently
+    # coerced to a mode.
+    _stub_basic_pitch(monkeypatch)
+    monkeypatch.setenv("ARRANGEMENT_MODE", "jazzy")
+    with pytest.raises(ValueError, match="arrangement_mode"):
+        transcribe_wav(sine_wav, instrument="piano")
+    # An explicit invalid request override fails the same way.
+    with pytest.raises(ValueError, match="arrangement_mode"):
+        transcribe_wav(sine_wav, instrument="piano", arrangement_mode="jazzy")
+    # And the valid values resolve cleanly through the env default.
+    monkeypatch.setenv("ARRANGEMENT_MODE", "faithful")
+    result = transcribe_wav(sine_wav, instrument="piano")
+    assert validate_alphatex(result.alphatex).valid
+

@@ -61,3 +61,6 @@ jobs:
 
       - name: Type-check and build
         run: npm run build
+
+      - name: Run helper unit tests
+        run: npm run test:helpers

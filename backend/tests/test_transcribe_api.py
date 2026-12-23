@@ -430,6 +430,7 @@ _OPTIONS_ENV_VARS = (
     "MAX_GUITAR_FRET_AUDIO",
     "TRANSCRIPTION_BACKEND",
     "TRANSCRIPTION_PRESET",
+    "ARRANGEMENT_MODE",
 )
 
 
@@ -851,3 +852,116 @@ def test_transcribe_options_reports_unavailable_backend_honestly(
     assert entry["id"] == "basic_pitch"
     assert entry["available"] is False
     assert entry["unavailable_reason"] == "model missing in this test"
+
+
+# --- v3.2: arrangement mode (playable / faithful) ------------------------------
+
+
+def test_arrangement_mode_forwarded_on_audio_path(tmp_path, monkeypatch) -> None:
+    captured: dict = {}
+    _stub_audio_pipeline(monkeypatch, captured)
+    response = client.post(
+        "/api/transcribe",
+        files={"file": ("song.wav", b"xx", "audio/wav")},
+        data={"arrangement_mode": "faithful"},
+    )
+    assert response.status_code == 200, response.text
+    assert captured["arrangement_mode"] == "faithful"
+    # Standard fields still flow through untouched.
+    assert captured["instrument"] == "guitar"
+
+
+def test_arrangement_mode_omitted_is_none(tmp_path, monkeypatch) -> None:
+    # Omitted field = server default (transcribe_wav resolves ARRANGEMENT_MODE).
+    captured: dict = {}
+    _stub_audio_pipeline(monkeypatch, captured)
+    response = client.post(
+        "/api/transcribe",
+        files={"file": ("song.wav", b"xx", "audio/wav")},
+    )
+    assert response.status_code == 200, response.text
+    assert captured["arrangement_mode"] is None
+
+
+def test_arrangement_mode_empty_field_is_none(tmp_path, monkeypatch) -> None:
+    # Omitted, empty (""), and whitespace-only fields all mean "unset".
+    captured: dict = {}
+    _stub_audio_pipeline(monkeypatch, captured)
+    response = client.post(
+        "/api/transcribe",
+        files={"file": ("song.wav", b"xx", "audio/wav")},
+        data={"arrangement_mode": "   "},
+    )
+    assert response.status_code == 200, response.text
+    assert captured["arrangement_mode"] is None
+
+
+def test_arrangement_mode_invalid_value_returns_422(tmp_path, monkeypatch) -> None:
+    response = client.post(
+        "/api/transcribe",
+        files={"file": ("song.wav", b"xx", "audio/wav")},
+        data={"arrangement_mode": "jazzy"},
+    )
+    assert response.status_code == 422
+    assert response.json()["detail"]["code"] == "invalid_arrangement_mode"
+
+
+def test_transcribe_options_include_arrangement_mode(monkeypatch) -> None:
+    data = client.get("/api/transcribe-options").json()
+    assert data["arrangement_mode"] == "playable"  # audio-path default
+    monkeypatch.setenv("ARRANGEMENT_MODE", "faithful")
+    data = client.get("/api/transcribe-options").json()
+    assert data["arrangement_mode"] == "faithful"
+
+
+def test_midi_upload_arrangement_default_faithful_override_honored(
+    tmp_path, monkeypatch
+) -> None:
+    # The .mid/.midi fast path defaults to the faithful (historical)
+    # arrangement, but an explicit arrangement_mode override is honored
+    # (opt-in) -- unlike the other audio-path-only advanced options.
+    import app.main as app_main
+
+    monkeypatch.setenv("TEMP_DIR", str(tmp_path))
+    captured: dict = {}
+    real_convert = app_main.convert_midi_to_validated_alphatex
+
+    def spy(*args, **kwargs):
+        captured.update(kwargs)
+        return real_convert(*args, **kwargs)
+
+    monkeypatch.setattr("app.main.convert_midi_to_validated_alphatex", spy)
+    mid = _write_midi_file(tmp_path / "melody.mid")
+    with mid.open("rb") as handle:
+        default = client.post(
+            "/api/transcribe",
+            files={"file": ("melody.mid", handle, "audio/midi")},
+        )
+    assert default.status_code == 200, default.text
+    assert captured.get("arrangement") == "faithful"
+    assert not any(
+        "arrangement_mode" in w for w in default.json()["warnings"]
+    )
+    with mid.open("rb") as handle:
+        opted_in = client.post(
+            "/api/transcribe",
+            files={"file": ("melody.mid", handle, "audio/midi")},
+            data={"arrangement_mode": "playable"},
+        )
+    assert opted_in.status_code == 200, opted_in.text
+    assert captured.get("arrangement") == "playable"
+    assert not any(
+        "arrangement_mode" in w and "ignored" in w
+        for w in opted_in.json()["warnings"]
+    )
+
+
+
+
+def test_transcribe_options_arrangement_mode_typo_is_echoed(monkeypatch) -> None:
+    # A typo'd ARRANGEMENT_MODE default is echoed honestly by the options
+    # endpoint (GET stays usable) and fails loudly with 422 on POST,
+    # matching the TRANSCRIPTION_BACKEND/PRESET convention.
+    monkeypatch.setenv("ARRANGEMENT_MODE", "jazzy")
+    data = client.get("/api/transcribe-options").json()
+    assert data["arrangement_mode"] == "jazzy"

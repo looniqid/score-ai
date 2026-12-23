@@ -1,4 +1,4 @@
-"""Unit tests for the MIDI -> alphaTex converter (Step 2).
+﻿"""Unit tests for the MIDI -> alphaTex converter (Step 2).
 
 Every test converts a synthetic PrettyMIDI and then feeds the generated
 alphaTex back through the deterministic validator (round-trip check),
@@ -12,12 +12,17 @@ import re
 
 from app.services.alphatex_validator import validate_alphatex
 from app.services.midi_to_alphatex import (
+    _Segment,
+    _SegmentNote,
+    _enforce_unique_strings,
     _extract_lead_melody,
+    _free_fingering,
     _make_beat_mapper,
     _reconcile_beats,
     _sanitize_beat_times,
     _subdivide_beats,
     _thin_beats,
+    _tuttut_entry_playable,
     _tuttut_fingerings,
     convert_midi_to_alphatex,
 )
@@ -1526,3 +1531,361 @@ def test_barline_pure_tie_beats_respect_carried_tie_cap() -> None:
     plain = _convert_and_validate(pm, use_tuttut=False)
     assert "(-.2 -.3 -.4 -.5 -.6).4{d}" in plain.alphatex
     assert not any("Decluttered" in w for w in plain.warnings)
+
+
+# --- v3.2: harmony- & playability-aware arrangement (arrangement="playable") --
+#
+# Regression tests modeled on the "First Kiss refine" piano-to-guitar
+# failures: unplayable carried ties across position shifts and barlines,
+# m2/m9/tritone bleed from sustained notes, blind octave folding, and the
+# preserved behaviors (open-string consonant ties, compact high grips,
+# fret-14 melody peaks, untouched piano, faithful default).
+
+
+def test_playable_tie_cut_when_fresh_notes_exceed_span_with_tie() -> None:
+    # Held 2.5 (B2, MIDI 47) tied under a fresh 14.1 (F#5, MIDI 78) peak:
+    # the combined fretted span 2..14 is unplayable, so the tie is cut and
+    # the fresh melody note keeps its natural high position (frets 0-14
+    # stay legal for melody peaks -- never clamped down to 7/12).
+    midi = _make_midi([(0, 2, 47), (1, 1, 78)])
+    result = _convert_and_validate(midi, use_tuttut=False, arrangement="playable")
+    assert "14.1" in result.alphatex
+    assert "2.5" in result.alphatex
+    assert "-.5" not in result.alphatex
+    assert any("Arrangement: cut" in w for w in result.warnings)
+    # Faithful mode keeps the historical tie under the fresh note.
+    faithful = _convert_and_validate(midi, use_tuttut=False)
+    assert "14.1" in faithful.alphatex
+    assert "-.5" in faithful.alphatex
+
+
+def test_playable_tie_cut_across_barline_into_new_chord() -> None:
+    # B4 (7.1) held across the barline into a fresh C4 (1.2): a m2 clash
+    # exactly at the downbeat -- the tie is cut at the barline instead of
+    # bleeding into the new bar.
+    midi = _make_midi([(0, 8, 71), (4, 1, 60)])
+    result = _convert_and_validate(midi, use_tuttut=False, arrangement="playable")
+    groups = _chord_groups(result.alphatex)
+    assert not any("1.2" in g and "-.1" in g for g in groups)
+    assert "1.2" in result.alphatex
+    assert "7.1" in result.alphatex
+    assert any("Arrangement: cut" in w for w in result.warnings)
+    # Faithful mode still carries the tie across the barline.
+    faithful = _convert_and_validate(midi, use_tuttut=False)
+    assert any("1.2" in g and "-.1" in g for g in _chord_groups(faithful.alphatex))
+
+
+def test_playable_two_fresh_note_collision_cuts_tie_instead_of_refingering() -> None:
+    # Held 2.5 with fresh C3 + D5: historically C3's natural 3.5 was
+    # occupied by the tie, so it was re-fingered onto 8.6 (the domino
+    # jump) under the tie; playable mode cuts the tie so C3 keeps its
+    # natural 3.5 position and both fresh notes survive untouched.
+    midi = _make_midi([(0, 4, 47), (1, 1, 48), (1, 1, 74)])
+    result = _convert_and_validate(midi, use_tuttut=False, arrangement="playable")
+    assert "8.6" not in result.alphatex
+    groups = _chord_groups(result.alphatex)
+    assert not any("10.1" in g and "-.5" in g for g in groups)
+    assert "10.1" in result.alphatex
+    assert "3.5" in result.alphatex
+    # Faithful mode still produces the historical domino re-fingering.
+    faithful = _convert_and_validate(midi, use_tuttut=False)
+    assert "8.6" in faithful.alphatex
+
+
+
+def test_playable_nonchord_tritone_carry_is_cut() -> None:
+    # D#3 (1.4) sustained into a fresh A3+A4 (2.3 + 5.1): the carried
+    # tritone against the A-rooted fresh material is cut; the fresh dyad
+    # stays intact (fresh melody/bass notes always win over old ties).
+    midi = _make_midi([(0, 4, 51), (1, 1, 57), (1, 1, 69)])
+    result = _convert_and_validate(midi, use_tuttut=False, arrangement="playable")
+    groups = _chord_groups(result.alphatex)
+    assert not any("2.3" in g and "-.4" in g for g in groups)
+    assert "(5.1 2.3)" in result.alphatex
+    assert any("Arrangement: cut" in w for w in result.warnings)
+    # Faithful mode still carries the dissonant tie under the fresh dyad.
+    faithful = _convert_and_validate(midi, use_tuttut=False)
+    assert any("2.3" in g and "-.4" in g for g in _chord_groups(faithful.alphatex))
+
+
+def test_playable_minor_ninth_carry_is_cut_even_on_open_string() -> None:
+    # B3 (0.2, open string 2) sustained into a fresh C5 (8.1): the
+    # compound m9 clash is cut even though the tie is an open string --
+    # only CONSONANT open-string ties are preserved.
+    midi = _make_midi([(0, 2, 59), (1, 1, 72)])
+    result = _convert_and_validate(midi, use_tuttut=False, arrangement="playable")
+    groups = _chord_groups(result.alphatex)
+    assert not any("8.1" in g and "-.2" in g for g in groups)
+    assert "8.1" in result.alphatex
+    assert "-.2" not in result.alphatex
+    assert any("Arrangement: cut" in w for w in result.warnings)
+
+
+def test_playable_folded_bass_clash_guard_drops_mud() -> None:
+    # Simultaneous B1 (MIDI 35) + C3 (48): the B1 folds up to B2 (47), a
+    # strict minor 2nd under the C3 -- the harmony guard drops the folded
+    # bass instead of planting it in the middle of the texture (blind
+    # octave folding fix). Whole-step (M2/sus2/add9) fold results survive.
+    midi = _make_midi([(0, 1, 35), (0, 1, 48)])
+    result = _convert_and_validate(midi, use_tuttut=False, arrangement="playable")
+    assert "3.5" in result.alphatex  # the C3 survives alone
+    assert not any("7.6" in tok or "2.5" in tok for g in _chord_groups(result.alphatex) for tok in g)
+    assert any("Harmony guard" in w for w in result.warnings)
+    # Faithful mode keeps the folded bass (47 ends up on string 6 after C3
+    # claims string 5 -- the historical mid-register collision).
+    faithful = _convert_and_validate(midi, use_tuttut=False)
+    assert "7.6" in faithful.alphatex
+
+
+def test_playable_folded_bass_whole_step_gap_is_kept() -> None:
+    # B1 (35) folds to B2 (47) next to D3 (50, open 0.4): a whole step
+    # (M2/sus2 territory) is consonant enough -- only the strict minor
+    # 2nd is mud.
+    midi = _make_midi([(0, 1, 35), (0, 1, 50)])
+    result = _convert_and_validate(midi, use_tuttut=False, arrangement="playable")
+    assert not any("Harmony guard" in w for w in result.warnings)
+    groups = _chord_groups(result.alphatex)
+    assert any("2.5" in g or "7.6" in g for g in groups)  # folded B2 kept
+    assert any("0.4" in g for g in groups)  # D3 (open) kept
+
+
+def test_playable_folded_melody_drops_blocking_inner_voice() -> None:
+    # MIDI 90 (F#6) folds down to 78 (F#5) and no longer tops the in-range
+    # Ab5 (80): the blocking higher inner voice is dropped so the melody
+    # keeps the top voice (never folded another octave lower). On the
+    # audio path the out-of-range note is dropped outright instead.
+    midi = _make_midi([(0, 1, 90), (0, 1, 80)])
+    result = _convert_and_validate(midi, use_tuttut=False, arrangement="playable")
+    assert "14.1" in result.alphatex  # F#5 kept as the top melody
+    assert "16.1" not in result.alphatex  # blocking Ab5 inner voice dropped
+    assert any("Harmony guard" in w for w in result.warnings)
+    # Faithful mode keeps both (the historical buried-melody behavior).
+    faithful = _convert_and_validate(midi, use_tuttut=False)
+    assert "16.1" in faithful.alphatex
+
+
+def test_playable_open_string_consonant_ties_survive() -> None:
+    # Open E2 under a stepwise C-D-E melody: the open-string bass is
+    # consonant (chord tone, fret 0 excluded from every span rule), so its
+    # ties survive the playable truncation exactly like in faithful mode.
+    pm = pretty_midi.PrettyMIDI(initial_tempo=120, resolution=480)
+    inst = pretty_midi.Instrument(program=25)
+    inst.notes.append(pretty_midi.Note(velocity=100, pitch=40, start=0.0, end=2.0))
+    for i, pitch in enumerate((60, 62, 64)):
+        inst.notes.append(
+            pretty_midi.Note(velocity=90, pitch=pitch, start=0.5 * (i + 1), end=0.5 * (i + 2))
+        )
+    pm.instruments.append(inst)
+    result = _convert_and_validate(pm, use_tuttut=False, arrangement="playable")
+    assert result.alphatex.count("0.6.") == 1
+    assert result.alphatex.count("-.6") == 3
+    assert " -.6)" in result.alphatex  # mixed struck + tied chord
+    assert not any("Arrangement: cut" in w for w in result.warnings)
+
+
+def test_playable_compact_high_grips_and_fret14_peaks_are_preserved() -> None:
+    # 12.1 + 9.6 (E5 + C#3, 3-fret span with an anchored note) and the
+    # (9.1 7.4) compact grip stay playable in harmony-aware mode; a melody
+    # peak at 14.1 (F#5, whose only position IS fret 14) is forced and
+    # survives the hand-jump rule.
+    assert _tuttut_entry_playable({76: (1, 12), 49: (6, 9)}, 14, 5, harmony_aware=True)
+    assert _tuttut_entry_playable({73: (1, 9), 57: (4, 7)}, 14, 5, harmony_aware=True)
+    assert _tuttut_entry_playable(
+        {78: (1, 14)}, 14, 5, prev_mean_fret=2.0, harmony_aware=True
+    )
+    # Backward-compatible call signature (faithful mode) is unchanged.
+    assert _tuttut_entry_playable({76: (1, 12), 49: (6, 9)}, 14, 5)
+    # A mid-position grip far below the previous hand position is rejected
+    # when no pitch forces it (unnecessary position jump)...
+    assert not _tuttut_entry_playable(
+        {59: (4, 4), 62: (3, 7)}, 14, 5, prev_mean_fret=14.0, harmony_aware=True
+    )
+    # ...but only in harmony-aware mode: the faithful guard ignores it.
+    assert _tuttut_entry_playable({59: (4, 4), 62: (3, 7)}, 14, 5, prev_mean_fret=14.0)
+
+
+def test_playable_melody_refingering_allows_fret_14() -> None:
+    # C#5 (73) with its natural 9.1 string occupied: 14.2 is the only
+    # alternative, legal for a melody-role note (fret-14 ceiling) and
+    # illegal under the historical fret-12 re-fingering cap.
+    from app.services.midi_to_alphatex import _PLAYABLE_MELODY_MAX_FRET
+
+    assert _free_fingering(73, {1}, 9, max_fret=_PLAYABLE_MELODY_MAX_FRET) == (2, 14)
+    assert _free_fingering(73, {1}, 9) is None
+    # Integration: F#5 (78) melody peaks render at 14.1, never clamped down.
+    midi = _make_midi([(0, 1, 78), (1, 1, 74)])
+    result = _convert_and_validate(midi, use_tuttut=False, arrangement="playable")
+    assert "14.1" in result.alphatex
+
+
+def test_playable_piano_output_is_completely_untouched() -> None:
+    midi = _make_midi([(0, 1, 60), (0, 1, 64), (1, 1, 67), (2, 2.5, 72)], program=1)
+    faithful = convert_midi_to_alphatex(midi, instrument="piano")
+    playable = convert_midi_to_alphatex(midi, instrument="piano", arrangement="playable")
+    assert faithful.alphatex == playable.alphatex
+    assert validate_alphatex(playable.alphatex).valid
+
+
+def test_playable_enforce_unique_strings_prefers_fresh_notes() -> None:
+    # Same-string collision: a fresh note (even quiet) beats a loud old
+    # tie in playable mode; faithful mode keeps the historic velocity rule.
+    def _seg():
+        return _Segment(
+            start=0,
+            units=4,
+            base=4,
+            dots=0,
+            content=(
+                _SegmentNote(pitch=71, string=1, fret=7, tie=True, velocity=100),
+                _SegmentNote(pitch=69, string=1, fret=5, tie=False, velocity=40),
+            ),
+        )
+
+    fresh = _seg()
+    _enforce_unique_strings([fresh], "guitar", [], prefer_fresh=True)
+    assert [c.pitch for c in fresh.content] == [69]
+    historic = _seg()
+    _enforce_unique_strings([historic], "guitar", [])
+    assert [c.pitch for c in historic.content] == [71]
+
+
+def test_playable_zero_dangling_ties_across_barlines() -> None:
+    # A chord ringing across the barline into a dissonant fresh chord:
+    # every cut lands exactly on a beat boundary, the output validates
+    # (the validator's "tie has no matching note in the previous beat"
+    # rule rejects orphan -.s continuations), and no chord mixes the B3
+    # tie with the fresh C4 that displaced it.
+    midi = _make_midi([(0, 6, 64), (0, 6, 59), (0, 6, 55), (4, 1, 60), (4, 1, 64)])
+    result = _convert_and_validate(midi, use_tuttut=False, arrangement="playable")
+    groups = _chord_groups(result.alphatex)
+    assert not any("1.2" in g and "-.2" in g for g in groups)
+    assert any("Arrangement: cut" in w for w in result.warnings)
+    # _convert_and_validate already asserts validator-clean output.
+
+
+def test_playable_mode_is_opt_in_and_faithful_is_the_default() -> None:
+    # The converter default stays byte-for-byte faithful.
+    midi = _make_midi([(0, 4, 47), (1, 1, 48), (1, 1, 74)])
+    default = _convert_and_validate(midi, use_tuttut=False)
+    explicit = _convert_and_validate(midi, use_tuttut=False, arrangement="faithful")
+    assert default.alphatex == explicit.alphatex
+
+
+def test_invalid_arrangement_raises_value_error() -> None:
+    midi = _make_midi([(0, 1, 60)])
+    with pytest.raises(ValueError):
+        convert_midi_to_alphatex(midi, arrangement="jazzy")
+
+
+def test_playable_two_note_g2_b4_grip_is_untouched() -> None:
+    # Standard tuning has exactly ONE G2 (3.6) and 7.1 is already B4's
+    # closest position: a playable two-note G2+B4 grip cannot be reduced
+    # or re-fingered closer, so it survives playable mode intact (the
+    # pruner/guard only reject grips a lower placement could avoid).
+    midi = _make_midi([(0, 1, 43), (0, 1, 71)])
+    result = _convert_and_validate(midi, use_tuttut=False, arrangement="playable")
+    groups = _chord_groups(result.alphatex)
+    assert any("3.6" in g and "7.1" in g for g in groups)
+    assert not any("Harmony guard" in w for w in result.warnings)
+
+
+def test_playable_truly_wide_grips_are_pruned() -> None:
+    # 3.6 + 7.1 + 12.1 (G2, B4, E5): a 9-fret non-open stretch spanning
+    # low AND high positions -- genuinely unplayable, so the middle voice
+    # is pruned (unlike the forced two-note G2+B4 grip).
+    midi = _make_midi([(0, 1, 43), (0, 1, 71), (0, 1, 76)])
+    result = _convert_and_validate(midi, use_tuttut=False, arrangement="playable")
+    groups = _chord_groups(result.alphatex)
+    assert any("3.6" in g and "12.1" in g for g in groups)  # bass + melody kept
+    assert not any("7.1" in g for g in groups)  # middle voice pruned
+    assert any("inner chord voices" in w for w in result.warnings)
+
+
+def test_position_span_limit_is_tighter_at_low_frets() -> None:
+    # Physical fret spacing is WIDEST at frets 1-5 (the hardest place to
+    # stretch) and narrows toward fret 14, so the position-aware limit is
+    # 4 in low positions and the full configured limit up the neck.
+    from app.services.midi_to_alphatex import _position_span_limit
+
+    low = _position_span_limit({43: (6, 3), 71: (1, 7)}, 5, True)
+    assert low == 4  # anchored at fret 3 -> tighter low-position limit
+    high = _position_span_limit({49: (6, 9), 76: (1, 12)}, 5, True)
+    assert high == 5  # anchored at fret 9 -> full limit (frets closer)
+    assert _position_span_limit({43: (6, 3), 71: (1, 7)}, 5, False) == 5
+    # A tighter user config is never loosened, and open strings never
+    # anchor the position (the fretted note does).
+    assert _position_span_limit({43: (6, 3), 71: (1, 7)}, 3, True) == 3
+    assert _position_span_limit({40: (6, 0), 60: (5, 3)}, 5, True) == 4
+    assert _position_span_limit({40: (6, 0), 71: (1, 7)}, 5, True) == 5
+
+
+def test_truncate_clashing_ties_exempts_chord_internal_minor_seconds() -> None:
+    # A carried B3 (59) over a fresh Cmaj7: B (the 7th) and the fresh C
+    # voices form legitimate ACTIVE chord-tone pairs, so the m2/M7 cuts
+    # are waived when the C voices are inner; the moment one of them is
+    # the fresh bass/melody anchor (or a note is non-chord), the tie dies.
+    from app.services.harmony import ChordSpan, HarmonyInfo, KeyEstimate
+    from app.services.midi_to_alphatex import (
+        _ActiveSpan,
+        _Event,
+        _QNote,
+        _truncate_clashing_ties,
+    )
+
+    harmony = HarmonyInfo(
+        key=KeyEstimate(None, None, 0.0),
+        chord_spans=[ChordSpan(0, 16, 0, "maj7", frozenset({0, 4, 7, 11}))],
+        window=2,
+    )
+    ev = _Event(
+        4,
+        (
+            _QNote(43, 8, 100),
+            _QNote(48, 8, 100),
+            _QNote(60, 8, 100),
+            _QNote(64, 8, 100),
+        ),
+    )
+
+    # G2 bass, both C voices inner: chord-internal B/C pairs are exempt.
+    roles_inner = {4: {43: "bass", 48: "inner", 60: "inner", 64: "melody"}}
+    active = {
+        2: _ActiveSpan(pitch=59, start=0, end=16, velocity=100, string=2, fret=0)
+    }
+    assert _truncate_clashing_ties(active, 4, ev, {}, harmony, roles_inner, 5) == 0
+    assert 2 in active  # the B3 tie survives
+
+    # Control: the m2 partner is the fresh BASS anchor -> no exemption.
+    roles_bass = {4: {48: "bass", 43: "inner", 60: "inner", 64: "melody"}}
+    active2 = {
+        2: _ActiveSpan(pitch=59, start=0, end=16, velocity=100, string=2, fret=0)
+    }
+    assert _truncate_clashing_ties(active2, 4, ev, {}, harmony, roles_bass, 5) == 1
+    assert 2 not in active2
+
+
+def test_voice_keep_score_exempts_chord_internal_minor_seconds() -> None:
+    # The m2/M7 penalty against the melody/bass anchors is waived when
+    # both notes are active chord tones (B and C inside a sounding Cmaj7)
+    # and applied inside a plain triad where the B is non-chord.
+    from app.services.harmony import ChordSpan, HarmonyInfo, KeyEstimate
+    from app.services.midi_to_alphatex import _Event, _QNote, _voice_keep_score
+
+    maj7 = HarmonyInfo(
+        key=KeyEstimate(None, None, 0.0),
+        chord_spans=[ChordSpan(0, 16, 0, "maj7", frozenset({0, 4, 7, 11}))],
+        window=2,
+    )
+    triad = HarmonyInfo(
+        key=KeyEstimate(None, None, 0.0),
+        chord_spans=[ChordSpan(0, 16, 0, "maj", frozenset({0, 4, 7}))],
+        window=2,
+    )
+    ev = _Event(4, (_QNote(48, 8, 100), _QNote(59, 8, 100), _QNote(64, 8, 100)))
+    b_note = ev.notes[1]  # B3 (59), the chord's 7th
+    in_maj7 = _voice_keep_score(b_note, ev, "inner", maj7, 64, 48)
+    in_triad = _voice_keep_score(b_note, ev, "inner", triad, 64, 48)
+    assert in_maj7 > in_triad
+    assert in_maj7 == 0.5 + 0.6  # role + chord tone, penalties waived
+
+

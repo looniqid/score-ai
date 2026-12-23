@@ -206,6 +206,22 @@ def get_drop_high_out_of_range_notes() -> bool:
     return raw not in ("0", "false", "no", "off")
 
 
+def get_arrangement_mode() -> str:
+    """Live ARRANGEMENT_MODE env value for the audio path (default "playable").
+
+    ``"playable"`` (default) enables the v3.2 harmony- and
+    playability-aware guitar arrangement; ``"faithful"`` keeps the
+    historical converter behavior. The raw value is echoed honestly (a
+    typo is reported by ``GET /api/transcribe-options`` and fails loudly
+    with 422 at the use site, matching the TRANSCRIPTION_BACKEND /
+    TRANSCRIPTION_PRESET convention) instead of being silently coerced.
+    Only the audio path resolves this default: direct ``.mid``/``.midi``
+    uploads and the piano-roll re-entry endpoint stay "faithful" unless
+    the request opts in, so clean-MIDI round-trips remain deterministic.
+    """
+    return os.getenv("ARRANGEMENT_MODE", "playable").strip().lower()
+
+
 # Hard bounds for the audio-path guitar fret ceiling (the same bounds the
 # frontend's "Max fret" input is clamped to and ``POST /api/transcribe``
 # validates per-request overrides against).

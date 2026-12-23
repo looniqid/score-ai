@@ -15,6 +15,7 @@ from starlette.responses import JSONResponse
 from app.config import (
     GUITAR_FRET_MAX,
     GUITAR_FRET_MIN,
+    get_arrangement_mode,
     get_cors_origins,
     get_default_transcription_backend,
     get_default_transcription_preset,
@@ -189,6 +190,23 @@ def _parse_optional_fret(raw: Optional[str]) -> Optional[int]:
     return value
 
 
+def _parse_optional_arrangement(raw: Optional[str]) -> Optional[str]:
+    """Parse the optional arrangement-mode form field ("faithful"/"playable")."""
+    cleaned = _clean_optional_form(raw)
+    if cleaned is None:
+        return None
+    lowered = cleaned.lower()
+    if lowered not in ("faithful", "playable"):
+        raise HTTPException(
+            status_code=422,
+            detail=_error(
+                "invalid_arrangement_mode",
+                "arrangement_mode must be 'faithful' or 'playable'.",
+            ),
+        )
+    return lowered
+
+
 def _validate_transcription_backend(raw: Optional[str]) -> str:
     """Resolve + validate the transcription backend (unknown/unavailable -> 422).
 
@@ -253,6 +271,7 @@ def get_transcribe_options() -> TranscribeOptionsResponse:
         max_guitar_fret_audio=get_max_guitar_fret_audio(),
         guitar_fret_min=GUITAR_FRET_MIN,
         guitar_fret_max=GUITAR_FRET_MAX,
+        arrangement_mode=get_arrangement_mode(),
         transcription_backend=get_default_transcription_backend(),
         transcription_preset=get_default_transcription_preset(),
         transcription_backends=backend_infos,
@@ -294,9 +313,11 @@ def _run_transcription_pipeline(
     ``temp_workspace`` context manager removes every intermediate file
     (upload, yt-dlp download, WAV, MIDI) on both success and failure.
 
-    ``advanced`` carries the optional per-request overrides. They only
-    apply to the audio transcription path; the ``.mid``/``.midi`` fast path
-    ignores them and appends a warning whenever any were supplied.
+    ``advanced`` carries the optional per-request overrides. Except for
+    ``arrangement_mode`` (also honored on the ``.mid``/``.midi`` fast path
+    as an opt-in) they only apply to the audio transcription path; the
+    fast path ignores them and appends a warning whenever any were
+    supplied.
     """
     with temp_workspace(base_dir=get_temp_dir()) as workspace:
         title = Path(upload_filename).stem or "Untitled"
@@ -329,6 +350,15 @@ def _run_transcription_pipeline(
                 # keep octave folding instead of dropping them like the
                 # audio path drops overtone artifacts.
                 drop_high_out_of_range=False,
+                # v3.2: clean-MIDI uploads default to the faithful
+                # (historical) arrangement, but an explicit
+                # arrangement_mode override IS honored (opt-in) -- unlike
+                # the other advanced options, which are audio-path-only.
+                arrangement=(
+                    "faithful"
+                    if advanced.arrangement_mode is None
+                    else advanced.arrangement_mode
+                ),
             )
             supplied_overrides = [
                 field_name
@@ -379,6 +409,7 @@ def _run_transcription_pipeline(
             max_guitar_fret_audio=advanced.max_guitar_fret_audio,
             transcription_backend=advanced.transcription_backend,
             transcription_preset=advanced.transcription_preset,
+            arrangement_mode=advanced.arrangement_mode,
         )
 
 
@@ -397,6 +428,7 @@ async def transcribe(
     max_guitar_fret_audio: Optional[str] = Form(None),
     transcription_backend: Optional[str] = Form(None),
     transcription_preset: Optional[str] = Form(None),
+    arrangement_mode: Optional[str] = Form(None),
 ) -> TranscribeResponse:
     """Transcribe an uploaded audio/MIDI file or a URL into validated alphaTex."""
     has_file = file is not None
@@ -450,6 +482,7 @@ async def transcribe(
         max_guitar_fret_audio=_parse_optional_fret(max_guitar_fret_audio),
         transcription_backend=_clean_optional_form(transcription_backend),
         transcription_preset=_clean_optional_form(transcription_preset),
+        arrangement_mode=_parse_optional_arrangement(arrangement_mode),
     )
     # Resolve + validate the backend and preset against the registry (the
     # resolved server default is validated too, so a misconfigured env
@@ -643,6 +676,14 @@ async def notes_to_alphatex(
             status_code=422,
             detail=_error("invalid_mode", "mode must be 'full' or 'lead'."),
         )
+    if request.arrangement not in ("faithful", "playable"):
+        raise HTTPException(
+            status_code=422,
+            detail=_error(
+                "invalid_arrangement",
+                "arrangement must be 'faithful' or 'playable'.",
+            ),
+        )
     _validate_notes_request(request.notes, request.tempo_bpm)
 
     def _convert() -> ConversionResult:
@@ -664,6 +705,7 @@ async def notes_to_alphatex(
             overtone_filter_enabled=False,
             drop_high_out_of_range=False,
             skip_cleanup=request.skip_cleanup,
+            arrangement=request.arrangement,
         )
 
     result = await run_in_threadpool(_convert)

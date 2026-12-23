@@ -16,6 +16,7 @@ from typing import Optional, Sequence
 import pretty_midi
 
 from app.config import (
+    get_arrangement_mode,
     get_bpm_preferred_max,
     get_bpm_preferred_min,
     get_default_transcription_backend,
@@ -207,6 +208,7 @@ def transcribe_wav(
     max_guitar_fret_audio: Optional[int] = None,
     transcription_backend: Optional[str] = None,
     transcription_preset: Optional[str] = None,
+    arrangement_mode: Optional[str] = None,
 ) -> ConversionResult:
     """Transcribe a mono 22050 Hz WAV into validated alphaTex.
 
@@ -238,6 +240,11 @@ def transcribe_wav(
         transcription_preset: Per-request sensitivity preset id
             (``None`` = ``TRANSCRIPTION_PRESET`` env default,
             ``"balanced"``). Unknown ids raise ``ValueError``.
+        arrangement_mode: Per-request override of the ``ARRANGEMENT_MODE``
+            env toggle (``None`` = env default, ``"playable"``): the v3.2
+            harmony- and playability-aware guitar arrangement. Must be
+            ``"faithful"`` or ``"playable"``; anything else raises
+            ``ValueError``. Piano output is unaffected.
 
     Returns:
         A ``ConversionResult`` whose alphaTex passed the validator. When
@@ -293,6 +300,18 @@ def transcribe_wav(
     )
     beat_times = _extract_beat_times(wav_path, enabled=beat_tracking_enabled)
 
+    # v3.2: arrangement mode resolution -- the AUDIO path resolves the
+    # ARRANGEMENT_MODE env default (default "playable"); direct .mid/.midi
+    # uploads and the piano-roll re-entry endpoint stay "faithful" unless
+    # the request opts in.
+    apply_arrangement = (
+        get_arrangement_mode() if arrangement_mode is None else arrangement_mode
+    )
+    if apply_arrangement not in ("faithful", "playable"):
+        raise ValueError(
+            f"arrangement_mode must be 'faithful' or 'playable', got {apply_arrangement!r}"
+        )
+
     result = convert_midi_to_validated_alphatex(
         midi_data,
         bpm=bpm,
@@ -307,6 +326,7 @@ def transcribe_wav(
         drop_high_out_of_range=drop_high_out_of_range_notes,
         max_fret_audio=max_guitar_fret_audio,
         beat_times=beat_times,
+        arrangement=apply_arrangement,
     )
     if beat_times is None and beat_tracking_enabled:
         # Beat tracking was enabled (env default or request override) but
@@ -352,6 +372,7 @@ def convert_midi_to_validated_alphatex(
     max_fret_audio: Optional[int] = None,
     beat_times: Optional[Sequence[float]] = None,
     skip_cleanup: bool = False,
+    arrangement: Optional[str] = None,
 ) -> ConversionResult:
     """Convert a PrettyMIDI object (or ``.mid`` path) into validated alphaTex.
 
@@ -396,6 +417,12 @@ def convert_midi_to_validated_alphatex(
             transcription path never sets this. The returned
             ``ConversionResult.notes`` then contains the input notes
             unchanged.
+        arrangement: ``None`` (default) keeps the converter's "faithful"
+            historical behavior; ``"playable"`` / ``"faithful"`` are
+            forwarded verbatim to the converter. The AUDIO path env
+            default (``ARRANGEMENT_MODE``, ``"playable"``) is resolved by
+            :func:`transcribe_wav`, not here, so direct ``.mid`` uploads
+            and the piano-roll re-entry endpoint stay deterministic.
 
     Raises:
         ValueError: For invalid caller-supplied parameters (mapped to 422).
@@ -451,6 +478,7 @@ def convert_midi_to_validated_alphatex(
             drop_high_out_of_range=apply_drop_high,
             beat_times=list(beat_times) if beat_times is not None else None,
             skip_cleanup=skip_cleanup,
+            arrangement=("faithful" if arrangement is None else arrangement),
         )
     except ValueError:
         # Invalid caller-supplied parameters (bpm, time signature, ...).

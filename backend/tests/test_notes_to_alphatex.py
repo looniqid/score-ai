@@ -457,3 +457,75 @@ def test_stubbed_transcribe_without_notes_defaults_empty(monkeypatch) -> None:
     assert data["notes"] == []
     assert data["duration_s"] == 0.0
 
+
+
+# --- v3.2: arrangement mode (playable / faithful) on the re-entry path ---------
+
+
+def test_notes_to_alphatex_rejects_invalid_arrangement() -> None:
+    payload = {"tempo_bpm": 120, "notes": [_note_payload()], "arrangement": "jazzy"}
+    response = client.post("/api/notes-to-alphatex", json=payload)
+    assert response.status_code == 422, response.text
+    assert response.json()["detail"]["code"] == "invalid_arrangement"
+
+
+def test_notes_to_alphatex_arrangement_playable_is_forwarded() -> None:
+    # "First Kiss refine" style fixture: a held B2 (47) under a fresh C3
+    # (48) -- faithful keeps the m2 tie, playable cuts it. The re-entry
+    # endpoint must forward the arrangement verbatim.
+    notes = [
+        {"pitch": 47, "start_s": 0.0, "end_s": 2.0, "velocity": 100},
+        {"pitch": 48, "start_s": 0.5, "end_s": 1.0, "velocity": 100},
+    ]
+    faithful = client.post(
+        "/api/notes-to-alphatex", json={"tempo_bpm": 120, "notes": notes}
+    )
+    assert faithful.status_code == 200, faithful.text
+    playable = client.post(
+        "/api/notes-to-alphatex",
+        json={"tempo_bpm": 120, "notes": notes, "arrangement": "playable"},
+    )
+    assert playable.status_code == 200, playable.text
+    assert any(
+        "Arrangement: cut" in w for w in playable.json()["warnings"]
+    ), playable.json()["warnings"]
+    assert not any(
+        "Arrangement: cut" in w for w in faithful.json()["warnings"]
+    )
+    assert playable.json()["alphatex"] != faithful.json()["alphatex"]
+
+
+def test_validated_service_forwards_arrangement() -> None:
+    midi = _make_midi([(0.0, 1.0, 47, 100), (0.5, 0.5, 48, 100)], bpm=120)
+    result = convert_midi_to_validated_alphatex(
+        midi, bpm=120, overtone_filter_enabled=False,
+        drop_high_out_of_range=False, skip_cleanup=True, arrangement="playable",
+    )
+    assert any("Arrangement: cut" in w for w in result.warnings)
+    # None (the default) keeps the faithful behavior.
+    historic = convert_midi_to_validated_alphatex(
+        midi, bpm=120, overtone_filter_enabled=False,
+        drop_high_out_of_range=False, skip_cleanup=True,
+    )
+    assert not any("Arrangement: cut" in w for w in historic.warnings)
+
+
+def test_notes_to_alphatex_playable_composes_with_skip_cleanup() -> None:
+    # skip_cleanup=True + arrangement="playable" compose cleanly: the
+    # playable logic runs entirely AFTER the cleanup stage (on the
+    # quantized events), so the edited notes are still the source of
+    # truth -- no Stage 2-7 denoising is re-run, and a hand-added quiet
+    # note survives verbatim.
+    midi = _make_midi([(0.0, 0.5, 60, 100), (0.6, 0.62, 67, 1)], bpm=120)
+    result = convert_midi_to_validated_alphatex(
+        midi,
+        bpm=120,
+        overtone_filter_enabled=False,
+        drop_high_out_of_range=False,
+        skip_cleanup=True,
+        arrangement="playable",
+    )
+    assert [n.pitch for n in result.notes] == [60, 67]  # no re-filtering
+    assert "3.1" in result.alphatex  # the quiet G4 survives verbatim
+    assert validate_alphatex(result.alphatex).valid
+

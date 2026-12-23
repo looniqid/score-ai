@@ -85,6 +85,9 @@ class TranscriptionAdvancedOptions(BaseModel):
     max_guitar_fret_audio: Optional[int] = None
     transcription_backend: Optional[str] = None
     transcription_preset: Optional[str] = None
+    # v3.2: "playable" = harmony- & playability-aware guitar arrangement;
+    # "faithful" = historical converter behavior. Audio path only.
+    arrangement_mode: Optional[str] = None
 
 
 class TranscribeBackendInfo(BaseModel):
@@ -120,6 +123,7 @@ class TranscribeOptionsResponse(BaseModel):
     max_guitar_fret_audio: int
     guitar_fret_min: int
     guitar_fret_max: int
+    arrangement_mode: str
     transcription_backend: str
     transcription_preset: str
     transcription_backends: list[TranscribeBackendInfo]
@@ -146,6 +150,10 @@ class NotesToAlphatexRequest(BaseModel):
     instrument: str = "guitar"
     quantize: str = "16th"
     mode: str = "full"
+    # v3.2: "faithful" (default) keeps the deterministic re-entry behavior;
+    # "playable" opts the edited notes into the harmony- & playability-aware
+    # guitar arrangement.
+    arrangement: str = "faithful"
     skip_cleanup: bool = True
     notes: list[TranscribeNote]
 

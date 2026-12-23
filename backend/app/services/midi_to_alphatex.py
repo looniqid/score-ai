@@ -77,6 +77,15 @@ from pathlib import Path
 import pretty_midi
 
 from app.services.alphatex_validator import MAX_FRET
+from app.services.harmony import (
+    HarmonyInfo,
+    build_harmony,
+    diatonic_pcs,
+    estimate_key,
+    infer_chord_from_pitches,
+    is_minor_second,
+    is_tritone,
+)
 
 GRID_CHOICES = {"8th": 2, "16th": 4}
 GUITAR_PROGRAM = 25
@@ -148,6 +157,26 @@ _COMPACT_GRIP_SPAN = 3
 # dozens of beats, emitting unreadable walls of "(-.2 -.3 -.4 -.5 -.6).8"
 # pure-tie chords and forcing newly struck notes onto absurd frets.
 _MAX_CARRIED_TIES = 3
+# v3.2 "playable" arrangement mode: the chord fret-span limit is
+# position-dependent, following the PHYSICS of the instrument: inter-fret
+# spacing is WIDEST at frets 1-5 (a 4-fret stretch down low is physically
+# the hardest reach on the neck) and narrows toward the higher frets, so
+# the same hand span covers more frets at 6-14. Low-position grips
+# (lowest fretted fret 1-5) therefore get the tighter limit (span 4 when
+# max_chord_fret_span is 5), while grips anchored at frets 6-14 may use
+# the full ``max_chord_fret_span``. Frets 0-14 stay fully LEGAL for
+# melody peaks (14.1 = F#5) and compact high grips (12.1 + 9.6); these
+# limits only bound simultaneous stretches, and _PLAYABLE_MELODY_MAX_FRET
+# lets a melody-role re-fingering go to 14.
+_LOW_POSITION_MAX_FRET = 5
+_PLAYABLE_MELODY_MAX_FRET = 14
+# Consecutive hand-position jump limit (mean fretted fret between adjacent
+# events) for the playable-mode post-fingering guard; exempt when the new
+# event's pitches genuinely force the higher position (a fretted note
+# within 2 frets of its own minimum anchors the hand there -- e.g. 3.6 is
+# the ONLY position for G2 and 14.1 the closest for F#5, so a playable
+# two-note G2+B4 grip at (3.6 7.1) is always kept).
+_POSITION_JUMP_MAX = 7
 
 
 @dataclass
@@ -181,6 +210,10 @@ class ConversionResult:
     bpm: int = DEFAULT_BPM
     notes: list[TranscribedNote] = field(default_factory=list)
     duration_s: float = 0.0
+    # v3.2: key + local chord context computed in "playable" arrangement
+    # mode (None in faithful mode). Internal for now: not exposed in any
+    # API response model -- used by tests and debugging.
+    harmony: HarmonyInfo | None = None
 
 
 @dataclass
@@ -265,6 +298,7 @@ def convert_midi_to_alphatex(
     bpm_preferred_min: float = 55,
     bpm_preferred_max: float = 160,
     mode: str = "full",
+    arrangement: str = "faithful",
     overtone_filter_enabled: bool = False,
     overtone_onset_window_s: float = 0.05,
     overtone_velocity_ratio: float = 0.85,
@@ -298,6 +332,16 @@ def convert_midi_to_alphatex(
             a clean single-note melody line (weighted melody scoring per
             onset cluster: pitch, velocity, duration, and stepwise
             continuity) without chord stacking or tie walls.
+        arrangement: ``"faithful"`` (default, the historical behavior
+            byte-for-byte) or ``"playable"`` -- the v3.2 harmony- and
+            playability-aware guitar arrangement: Krumhansl-Schmuckler key
+            estimation plus half-beat local chord inference, melody/bass/
+            inner role classification, harmony-safe octave folding,
+            dissonance-aware voice selection, position-aware chord-span
+            limits, dual-trigger (span + harmony) carried-tie truncation,
+            and neighbor-aware fingering continuity. Piano output is
+            completely untouched in both modes; ``"playable"`` only
+            changes the guitar path.
         overtone_filter_enabled: Drop weak harmonic overtones that start within
             ``overtone_onset_window_s`` of a louder fundamental exactly 12, 19,
             or 24 semitones below and have velocity at or below
@@ -368,6 +412,10 @@ def convert_midi_to_alphatex(
         raise ValueError(f"instrument must be 'guitar' or 'piano', got {instrument!r}")
     if mode not in ("full", "lead"):
         raise ValueError(f"mode must be 'full' or 'lead', got {mode!r}")
+    if arrangement not in ("faithful", "playable"):
+        raise ValueError(
+            f"arrangement must be 'faithful' or 'playable', got {arrangement!r}"
+        )
     if quantize not in GRID_CHOICES:
         raise ValueError(f"quantize must be one of {sorted(GRID_CHOICES)}, got {quantize!r}")
     grid = GRID_CHOICES[quantize]
@@ -486,7 +534,10 @@ def convert_midi_to_alphatex(
     )
     if instrument == "guitar":
         _clamp_pitches_to_guitar(
-            events, warnings, drop_high=drop_high_out_of_range
+            events,
+            warnings,
+            drop_high=drop_high_out_of_range,
+            harmony_guard=(arrangement == "playable"),
         )
     if mode == "lead":
         # Strict single-note enforcement: even after the pre-quantization
@@ -499,10 +550,23 @@ def convert_midi_to_alphatex(
         # overtone-penalty duration check).
         _enforce_single_note(events, warnings)
         _clip_notes_at_next_onset(events, warnings)
+    # --- v3.2 playable arrangement: key/chord context + voice roles -----------
+    playable = instrument == "guitar" and arrangement == "playable"
+    harmony_info: HarmonyInfo | None = None
+    roles: dict[int, dict[int, str]] | None = None
     if instrument == "guitar":
-        _dedupe_event_pitches(events, warnings)
-        _select_voices(events, max_chord_voices, warnings)
-        _prune_wide_chords(events, max_chord_fret_span, warnings)
+        if playable:
+            _dedupe_event_pitches(events, warnings, collapse_pitch_classes=True)
+            harmony_info = build_harmony(estimate_key(merged_notes), events, grid)
+            roles = _classify_roles(events, harmony_info)
+        else:
+            _dedupe_event_pitches(events, warnings)
+        _select_voices(
+            events, max_chord_voices, warnings, roles=roles, harmony=harmony_info
+        )
+        _prune_wide_chords(
+            events, max_chord_fret_span, warnings, roles=roles, harmony=harmony_info
+        )
 
     measure_units_frac = Fraction(4 * ts_num * grid, ts_den)
     if measure_units_frac.denominator != 1:
@@ -523,6 +587,7 @@ def convert_midi_to_alphatex(
                 grid,
                 max_fret_audio=max_fret_audio,
                 max_span=max_chord_fret_span,
+                harmony_aware=playable,
             )
             if tuttut_result is None:
                 fallback = (
@@ -540,13 +605,28 @@ def convert_midi_to_alphatex(
                     # in the per-event loop below; the aligned events keep
                     # tuttut's optimization.
                     warnings.append(tuttut_reason + ".")
+        # Playable mode: the deterministic fallback is neighbor-aware, so a
+        # guard re-voicing stays near the previous event's hand position
+        # instead of always snapping back to open/first position and
+        # whiplashing the hand between beats.
+        fallback_center: float | None = None
         for ev in events:
-            mapping = fingerings.get(ev.start) or _first_position_mapping(
-                tuple(n.pitch for n in ev.notes), warnings
-            )
+            mapping = fingerings.get(ev.start)
+            if mapping is None:
+                mapping = _first_position_mapping(
+                    tuple(n.pitch for n in ev.notes),
+                    warnings,
+                    neighbor_fret_center=(
+                        fallback_center if playable and fallback_center is not None else None
+                    ),
+                )
             if len(mapping) != len(ev.notes):
                 ev.notes = tuple(n for n in ev.notes if n.pitch in mapping)
             fingerings[ev.start] = mapping
+            if mapping:
+                fretted = [fret for (_s, fret) in mapping.values() if fret > 0]
+                if fretted:
+                    fallback_center = sum(fretted) / len(fretted)
 
     # --- segmentation: ties, dotted durations, barlines ----------------------
     # Tie decluttering (Step 3.7) is audio-path only (drop_high_out_of_range
@@ -572,8 +652,11 @@ def convert_midi_to_alphatex(
             if (max_fret_audio is not None and instrument == "guitar")
             else None
         ),
+        harmony=harmony_info,
+        roles=roles,
+        tie_span=(max_chord_fret_span if playable else None),
     )
-    _enforce_unique_strings(segments, instrument, warnings)
+    _enforce_unique_strings(segments, instrument, warnings, prefer_fresh=playable)
     measures = _build_measures(segments, measure_units, grid, instrument)
 
     total_units = segments[-1].start + segments[-1].units if segments else 0
@@ -607,6 +690,7 @@ def convert_midi_to_alphatex(
             for n in merged_notes
         ],
         duration_s=max((n.end for n in merged_notes), default=0.0),
+        harmony=harmony_info,
     )
 
 
@@ -1368,7 +1452,8 @@ def _clip_notes_at_next_onset(events: list[_Event], warnings: list[str]) -> None
 
 
 def _clamp_pitches_to_guitar(
-    events: list[_Event], warnings: list[str], drop_high: bool = False
+    events: list[_Event], warnings: list[str], drop_high: bool = False,
+    harmony_guard: bool = False,
 ) -> None:
     """Octave-shift bass notes up; fold or drop out-of-range high notes.
 
@@ -1385,12 +1470,38 @@ def _clamp_pitches_to_guitar(
       would inject wrong pitches into the score.
 
     Events whose notes are all dropped are removed entirely.
+
+    v3.2 ``harmony_guard`` (``arrangement="playable"`` only): blind octave
+    folding is role-blind and wrecks voice separation. (Labels: MIDI 35 is
+    ``B1``, which folds up to ``B2`` = MIDI 47 -- the *First Kiss*-style
+    in-range ``B2`` (47) sustained under a fresh ``C3`` (48) is fixed by
+    the dual-trigger tie truncation instead, not here.) With the guard on:
+
+    * a bass folded UP from below the range is dropped when it sounds a
+      MINOR 2ND -- exactly 1 semitone against another voice, from either
+      side -- or when it lands above the lowest voice (an inverted
+      "bass" in the middle of the texture). It is never folded a second
+      octave up into the MIDI 59-74 mid-register (that inverts the
+      texture), and whole-step spacings (M2 / sus2 / add9 territory) are
+      consonant enough to keep;
+    * a top note folded DOWN (clean-MIDI path only; the audio path drops
+      out-of-range notes outright with a warning) that no longer tops the
+      chord keeps its melody role by DROPPING the blocking higher inner
+      voices -- folding down another octave would only sink the melody
+      further below the harmony.
+
+    Faithful mode keeps the historical behavior byte-for-byte.
     """
     shifted = 0
     dropped_high = 0
+    harmony_drops = 0
     for ev in events:
         kept: list[_QNote] = []
+        folded_up_flags: list[bool] = []
+        was_above_flags: list[bool] = []
         for n in ev.notes:
+            folded_up = n.pitch < MIN_GUITAR_PITCH
+            was_above = n.pitch > MAX_GUITAR_PITCH
             while n.pitch < MIN_GUITAR_PITCH:
                 n.pitch += 12
                 shifted += 1
@@ -1402,6 +1513,13 @@ def _clamp_pitches_to_guitar(
                     n.pitch -= 12
                     shifted += 1
             kept.append(n)
+            folded_up_flags.append(folded_up)
+            was_above_flags.append(was_above)
+        if harmony_guard and kept:
+            kept, guard_drops = _harmony_guard_event(
+                kept, folded_up_flags, was_above_flags
+            )
+            harmony_drops += guard_drops
         ev.notes = tuple(kept)
     events[:] = [ev for ev in events if ev.notes]
     if shifted:
@@ -1415,6 +1533,55 @@ def _clamp_pitches_to_guitar(
             f"(MIDI >{MAX_GUITAR_PITCH}) as likely overtone artifacts "
             "instead of octave-folding them down."
         )
+    if harmony_drops:
+        warnings.append(
+            f"Harmony guard: dropped {harmony_drops} octave-folded notes that "
+            "would have clashed with other voices (playable arrangement)."
+        )
+
+
+def _harmony_guard_event(
+    kept: list[_QNote],
+    folded_up_flags: list[bool],
+    was_above_flags: list[bool],
+) -> tuple[list[_QNote], int]:
+    """Resolve register clashes after octave folding (playable mode).
+
+    * Folded-up bass (source below MIDI 40): dropped when it sounds a
+      minor 2nd -- ``abs(folded - other) == 1`` against ANY other voice,
+      covering both sides (``B1``/MIDI 35 folds to ``B2``/47 and clashes
+      with ``C3``/48 below it exactly like a ``C2``-shaped clash above
+      it) -- or when it lands above the lowest voice (inverted texture).
+      Whole-step spacings (M2 / sus2 / add9) are kept: only the true m2
+      mud is dropped, and the note is never re-folded a second octave up
+      into the MIDI 59-74 mid-register.
+    * Folded-down melody (source above MIDI 86, clean-MIDI path only):
+      when ``-12`` no longer tops the chord, the BLOCKING higher in-range
+      inner voices are dropped so the melody stays the top voice (a
+      second fold-down would only bury it deeper).
+
+    Returns ``(survivors, dropped_count)``.
+    """
+    drop_ids: set[int] = set()
+    # Pass A: folded-down melodies -- drop the in-range voices that now
+    # sit above them so the melody keeps the top voice.
+    for i, note in enumerate(kept):
+        if not was_above_flags[i]:
+            continue
+        for j, other in enumerate(kept):
+            if j != i and other.pitch > note.pitch and not was_above_flags[j]:
+                drop_ids.add(j)
+    # Pass B: folded-up bass guards (strict minor-2nd, both sides).
+    for i, note in enumerate(kept):
+        if not folded_up_flags[i]:
+            continue
+        others = [kept[j] for j in range(len(kept)) if j != i]
+        m2_clash = any(abs(note.pitch - other.pitch) == 1 for other in others)
+        inverted = bool(others) and note.pitch > min(o.pitch for o in others)
+        if m2_clash or inverted:
+            drop_ids.add(i)
+    survivors = [note for i, note in enumerate(kept) if i not in drop_ids]
+    return survivors, len(kept) - len(survivors)
 
 
 def _enforce_single_note(events: list[_Event], warnings: list[str]) -> None:
@@ -1455,13 +1622,22 @@ def _enforce_single_note(events: list[_Event], warnings: list[str]) -> None:
         )
 
 
-def _dedupe_event_pitches(events: list[_Event], warnings: list[str]) -> None:
+def _dedupe_event_pitches(
+    events: list[_Event], warnings: list[str], collapse_pitch_classes: bool = False
+) -> None:
     """Drop pitches that collapsed onto each other after octave clamping.
 
     Two different source pitches an octave apart can clamp to the same
     value; keeping both would render two notes on the same string.
+
+    v3.2 playable mode (``collapse_pitch_classes=True``): in crowded events
+    (4+ voices) a redundant doubled pitch class (the same note name in two
+    octaves) is collapsed to its strongest octave -- the event's lowest and
+    highest voices are never collapsed -- so grips stay clean instead of
+    muddy. Faithful mode keeps only the exact-pitch dedupe.
     """
     dropped = 0
+    pc_dropped = 0
     for ev in events:
         best: dict[int, _QNote] = {}
         for n in ev.notes:
@@ -1471,12 +1647,175 @@ def _dedupe_event_pitches(events: list[_Event], warnings: list[str]) -> None:
         if len(best) != len(ev.notes):
             dropped += len(ev.notes) - len(best)
             ev.notes = tuple(best[p] for p in sorted(best))
+        if collapse_pitch_classes and len(ev.notes) >= 4:
+            lowest = min(n.pitch for n in ev.notes)
+            highest = max(n.pitch for n in ev.notes)
+            by_pc: dict[int, list[_QNote]] = {}
+            for n in ev.notes:
+                by_pc.setdefault(n.pitch % 12, []).append(n)
+            keep_ids: set[int] = set()
+            for group in by_pc.values():
+                if len(group) == 1:
+                    keep_ids.add(id(group[0]))
+                    continue
+                outer = [n for n in group if n.pitch in (lowest, highest)]
+                if outer:
+                    # The outer (bass/melody) voice of this pitch class
+                    # survives; the inner duplicate is mud.
+                    for n in outer:
+                        keep_ids.add(id(n))
+                else:
+                    keep_ids.add(
+                        id(max(group, key=lambda n: (n.velocity, n.end, n.pitch)))
+                    )
+            if len(keep_ids) != len(ev.notes):
+                pc_dropped += len(ev.notes) - len(keep_ids)
+                ev.notes = tuple(n for n in ev.notes if id(n) in keep_ids)
     if dropped:
         warnings.append(f"Dropped {dropped} duplicate pitches (identical after octave clamping).")
+    if pc_dropped:
+        warnings.append(
+            f"Dropped {pc_dropped} redundant doubled pitch-class voices in "
+            "crowded chords (playable arrangement)."
+        )
 
 
-def _select_voices(events: list[_Event], max_voices: int, warnings: list[str]) -> None:
-    """Cap each beat at ``max_voices`` notes (bass + melody + strongest first)."""
+def _classify_roles(
+    events: list[_Event], harmony: HarmonyInfo | None
+) -> dict[int, dict[int, str]]:
+    """Tag each note per event as melody / bass / inner (playable mode).
+
+    Melody: the continuous top line, chosen per event with the same
+    weighted scoring family as the lead extractor (pitch 0.4 / velocity
+    0.3 / duration 0.2 / stepwise continuity 0.1) so a momentary arpeggio
+    spike does not steal the role from the real tune. Bass: the chord-root
+    note of the inferred local chord when present (a valid inversion
+    anchor keeps the role), else the lowest pitch. Everything else is
+    inner. Roles are keyed ``event.start -> {pitch: role}``.
+    """
+    roles: dict[int, dict[int, str]] = {}
+    prev_melody: int | None = None
+    for ev in events:
+        if not ev.notes:
+            continue
+        if len(ev.notes) == 1:
+            roles[ev.start] = {ev.notes[0].pitch: "melody"}
+            prev_melody = ev.notes[0].pitch
+            continue
+        pitches = [n.pitch for n in ev.notes]
+        p_min, p_max = min(pitches), max(pitches)
+        max_vel = max(n.velocity for n in ev.notes)
+        max_dur = max(max(0, n.end - ev.start) for n in ev.notes)
+        best_note = ev.notes[-1]
+        best_score = -1.0
+        for n in ev.notes:
+            pitch_norm = (n.pitch - p_min) / (p_max - p_min) if p_max > p_min else 1.0
+            vel_norm = n.velocity / max_vel if max_vel > 0 else 0.0
+            dur_norm = max(0, n.end - ev.start) / max_dur if max_dur > 0 else 0.0
+            if prev_melody is None:
+                continuity = 0.0
+            else:
+                interval = abs(n.pitch - prev_melody)
+                continuity = 1.0 if interval <= 7 else (0.5 if interval <= 11 else 0.0)
+            score = (
+                0.4 * pitch_norm
+                + 0.3 * vel_norm
+                + 0.2 * dur_norm
+                + 0.1 * continuity
+            )
+            if score > best_score:
+                best_score, best_note = score, n
+        melody = best_note
+        bass = None
+        chord = harmony.chord_at(ev.start) if harmony is not None else None
+        if chord is not None and chord.root_pc is not None:
+            roots = [n for n in ev.notes if n.pitch % 12 == chord.root_pc]
+            if roots:
+                bass = min(roots, key=lambda n: n.pitch)
+        if bass is None or bass is melody:
+            bass = min(ev.notes, key=lambda n: n.pitch)
+        entry: dict[int, str] = {}
+        for n in ev.notes:
+            if n is melody:
+                entry[n.pitch] = "melody"
+            elif n is bass:
+                entry[n.pitch] = "bass"
+            else:
+                entry[n.pitch] = "inner"
+        roles[ev.start] = entry
+        prev_melody = melody.pitch
+    return roles
+
+
+def _voice_keep_score(
+    note: _QNote,
+    ev: _Event,
+    role: str,
+    harmony: HarmonyInfo | None,
+    melody_pitch: int | None,
+    bass_pitch: int | None,
+) -> float:
+    """Musical keep-priority of a chord voice (playable mode).
+
+    Protected roles (melody, bass/chord root, chord 3rd/7th) outrank loud
+    non-chord tones; semitone/tritone clashes against the melody or bass
+    are penalized so dissonant inner voices are dropped before anything
+    structurally important. Higher score = more worth keeping.
+    """
+    score = {"melody": 2.0, "bass": 1.8, "inner": 0.5}[role]
+    chord = harmony.chord_at(ev.start) if harmony is not None else None
+    if chord is not None and chord.root_pc is not None:
+        pc = note.pitch % 12
+        if pc == chord.root_pc:
+            score += 1.0
+        elif pc in chord.pcs:
+            score += 0.6
+        else:
+            score -= 0.8  # non-chord tone
+    elif harmony is not None:
+        scale = diatonic_pcs(harmony.key)
+        if scale is not None:
+            if note.pitch % 12 in scale:
+                score += 0.2
+            else:
+                score -= 0.4  # off-key bleed
+    for anchor, penalty in ((melody_pitch, 1.5), (bass_pitch, 1.2)):
+        if anchor is not None and anchor != note.pitch:
+            if is_minor_second(note.pitch, anchor):
+                # Exempt a legitimate ACTIVE chord-tone pair (e.g. the B
+                # and C of a sounding Cmaj7): the penalty targets clashes
+                # where at least one of the two notes is non-chord.
+                both_chord_tones = (
+                    chord is not None
+                    and chord.root_pc is not None
+                    and note.pitch % 12 in chord.pcs
+                    and anchor % 12 in chord.pcs
+                )
+                if not both_chord_tones:
+                    score -= penalty
+            elif is_tritone(note.pitch, anchor) and (
+                chord is None or note.pitch % 12 not in chord.pcs
+            ):
+                score -= 1.0
+    return score
+
+
+def _select_voices(
+    events: list[_Event],
+    max_voices: int,
+    warnings: list[str],
+    roles: dict[int, dict[int, str]] | None = None,
+    harmony: HarmonyInfo | None = None,
+) -> None:
+    """Cap each beat at ``max_voices`` notes (bass + melody + strongest first).
+
+    Playable mode (``roles``/``harmony`` supplied) keeps the melody and the
+    bass/chord-root anchors unconditionally, then fills the remaining
+    slots by musical keep-score (chord membership, role, dissonance
+    against the melody/bass) instead of raw velocity, so a loud non-chord
+    tone can no longer crowd out the chord's 3rd or 7th. Faithful mode
+    (no roles/harmony) is byte-for-byte the historical behavior.
+    """
     limit = max(1, min(int(max_voices), 6))
     dropped = 0
     for ev in events:
@@ -1484,14 +1823,35 @@ def _select_voices(events: list[_Event], max_voices: int, warnings: list[str]) -
             continue
         lowest = min(ev.notes, key=lambda n: n.pitch)
         highest = max(ev.notes, key=lambda n: n.pitch)
-        keep_ids = {id(lowest), id(highest)}
-        for n in sorted(
-            (n for n in ev.notes if id(n) not in keep_ids),
-            key=lambda n: -n.velocity,
-        ):
-            if len(keep_ids) >= limit:
-                break
-            keep_ids.add(id(n))
+        if roles is None and harmony is None:
+            keep_ids = {id(lowest), id(highest)}
+            for n in sorted(
+                (n for n in ev.notes if id(n) not in keep_ids),
+                key=lambda n: -n.velocity,
+            ):
+                if len(keep_ids) >= limit:
+                    break
+                keep_ids.add(id(n))
+        else:
+            ev_roles = (roles or {}).get(ev.start, {})
+            melody_note = next(
+                (n for n in ev.notes if ev_roles.get(n.pitch) == "melody"), highest
+            )
+            bass_note = next(
+                (n for n in ev.notes if ev_roles.get(n.pitch) == "bass"), lowest
+            )
+            keep_ids = {id(melody_note), id(bass_note)}
+            rest = sorted(
+                (n for n in ev.notes if id(n) not in keep_ids),
+                key=lambda n: -_voice_keep_score(
+                    n, ev, ev_roles.get(n.pitch, "inner"), harmony,
+                    melody_note.pitch, bass_note.pitch,
+                ),
+            )
+            for n in rest:
+                if len(keep_ids) >= limit:
+                    break
+                keep_ids.add(id(n))
         new_notes = tuple(n for n in ev.notes if id(n) in keep_ids)
         dropped += len(ev.notes) - len(new_notes)
         ev.notes = new_notes
@@ -1516,29 +1876,79 @@ def _fret_span(mapping: dict[int, tuple[int, int]]) -> int:
     return max(frets) - min(frets)
 
 
-def _prune_wide_chords(events: list[_Event], max_span: int, warnings: list[str]) -> None:
+def _position_span_limit(
+    mapping: dict[int, tuple[int, int]], max_span: int, position_aware: bool
+) -> int:
+    """Effective fret-span limit for a grip (playable mode is position-aware).
+
+    Physical fret spacing is WIDEST at frets 1-5 and narrows toward fret
+    14, so a given hand stretch covers fewer frets down low: grips anchored
+    in the low positions (lowest fretted fret 1-5) get the tighter limit
+    (span 4 when ``max_span`` is 5, never above 4), while grips at frets
+    6-14 may use the full ``max_span`` (the frets are closer together up
+    the neck). Faithful mode always returns ``max_span`` unchanged.
+    """
+    if not position_aware:
+        return max_span
+    frets = [fret for (_string, fret) in mapping.values() if fret > 0]
+    if frets and min(frets) <= _LOW_POSITION_MAX_FRET:
+        return min(max_span, 4)
+    return max_span
+
+
+def _prune_wide_chords(
+    events: list[_Event],
+    max_span: int,
+    warnings: list[str],
+    roles: dict[int, dict[int, str]] | None = None,
+    harmony: HarmonyInfo | None = None,
+) -> None:
     """Prune inner chord voices until the fretted-note span fits one hand.
 
     Open strings (fret 0) are excluded from the span so voicings like
     ``(0.6 10.1)`` are not falsely pruned. The lowest bass and highest
     melody notes always survive; if they alone exceed the span the chord is
     kept and reported via a warning.
+
+    Playable mode (``roles``/``harmony`` supplied): the pruning victim is
+    chosen by musical keep-score -- dissonant non-chord inner voices die
+    before chord tones -- and the span limit is position-dependent (see
+    :func:`_position_span_limit`: tighter at the physically wider low
+    frets, the full limit up the neck). Faithful mode drops the weakest,
+    lowest middle note exactly as before.
     """
     dropped = 0
     wide_kept = 0
+    position_aware = roles is not None or harmony is not None
     for ev in events:
+        ev_roles = (roles or {}).get(ev.start, {}) if position_aware else None
         while len(ev.notes) > 2:
             mapping = _estimate_frets(tuple(n.pitch for n in ev.notes))
-            if _fret_span(mapping) <= max_span:
+            if _fret_span(mapping) <= _position_span_limit(mapping, max_span, position_aware):
                 break
             lowest = min(ev.notes, key=lambda n: n.pitch)
             highest = max(ev.notes, key=lambda n: n.pitch)
             middle = [n for n in ev.notes if n is not lowest and n is not highest]
-            victim = min(middle, key=lambda n: (n.velocity, n.pitch))
+            if ev_roles is not None:
+                melody_note = next(
+                    (n for n in ev.notes if ev_roles.get(n.pitch) == "melody"), highest
+                )
+                bass_note = next(
+                    (n for n in ev.notes if ev_roles.get(n.pitch) == "bass"), lowest
+                )
+                victim = min(
+                    middle,
+                    key=lambda n: _voice_keep_score(
+                        n, ev, ev_roles.get(n.pitch, "inner"), harmony,
+                        melody_note.pitch, bass_note.pitch,
+                    ),
+                )
+            else:
+                victim = min(middle, key=lambda n: (n.velocity, n.pitch))
             ev.notes = tuple(n for n in ev.notes if n is not victim)
             dropped += 1
         mapping = _estimate_frets(tuple(n.pitch for n in ev.notes))
-        if _fret_span(mapping) > max_span:
+        if _fret_span(mapping) > _position_span_limit(mapping, max_span, position_aware):
             wide_kept += 1
     if dropped:
         warnings.append(
@@ -1552,7 +1962,9 @@ def _prune_wide_chords(events: list[_Event], max_span: int, warnings: list[str])
 
 
 def _first_position_mapping(
-    pitches: tuple[int, ...], warnings: list[str]
+    pitches: tuple[int, ...],
+    warnings: list[str],
+    neighbor_fret_center: float | None = None,
 ) -> dict[int, tuple[int, int]]:
     """Deterministic fret-distance fallback: lowest playable fret per pitch.
 
@@ -1560,6 +1972,12 @@ def _first_position_mapping(
     fret wins (ties resolve to the higher string). Pitches that cannot be
     placed on a free string fall back to any string; truly unplaceable
     pitches are dropped with a warning.
+
+    v3.2 playable mode (``neighbor_fret_center``): each candidate's cost is
+    ``fret + 0.8 * |fret - center|`` instead of the raw fret, so guard
+    re-voicings stay near the previous event's hand position instead of
+    always snapping back to open/first position and whiplashing the hand
+    between beats. ``None`` keeps the historical exact behavior.
     """
     mapping: dict[int, tuple[int, int]] = {}
     used: set[int] = set()
@@ -1578,7 +1996,13 @@ def _first_position_mapping(
         if not candidates:
             warnings.append(f"Note {p} cannot be played on a 6-string guitar and was dropped.")
             continue
-        fret, string = min(candidates)
+        if neighbor_fret_center is not None:
+            fret, string = min(
+                candidates,
+                key=lambda c: (c[0] + 0.8 * abs(c[0] - neighbor_fret_center), c[1]),
+            )
+        else:
+            fret, string = min(candidates)
         used.add(string)
         mapping[p] = (string, fret)
     return mapping
@@ -1629,6 +2053,7 @@ def _tuttut_fingerings(
     grid: int,
     max_fret_audio: int | None = None,
     max_span: int = 5,
+    harmony_aware: bool = False,
 ) -> tuple[dict[int, dict[int, tuple[int, int]]] | None, str | None]:
     """Map event pitches to ``{pitch: (alphaTex string, fret)}`` via tuttut.
 
@@ -1640,6 +2065,16 @@ def _tuttut_fingerings(
     20 frets (MIDI 40-84), which makes its internal out-of-bounds fix
     octave-fold pitches 85/86 and breaks the event alignment.
 
+    Capability note (v3.2, honest trade-off): tuttut's Viterbi optimizes
+    FINGERERING POSITIONS for the exact pitch set it is given -- including
+    alternative strings for single pitches and hand-position continuity
+    across its chord sequence -- but it does NOT simplify chords: it never
+    drops a voice or reduces a 4-finger grip to a 2-3 finger grip, and its
+    internal cost weights cannot be tuned without patching the package.
+    Role-aware chord simplification therefore happens BEFORE this call
+    (voice selection), and tuttut's OUTPUT is scored by our own guard
+    (:func:`_tuttut_entry_playable`) with selective per-event fallback.
+
     When ``max_fret_audio`` is set (the audio transcription path), every
     aligned event additionally passes :func:`_tuttut_entry_playable`, a
     post-fingering guard on tuttut's ACTUAL assigned frets: the MIDI-pitch
@@ -1650,6 +2085,13 @@ def _tuttut_fingerings(
     mapping exactly like re-voiced events do. Direct ``.mid``/``.midi``
     uploads (``max_fret_audio=None``) skip the guard entirely and keep
     tuttut's voicings unchanged.
+
+    v3.2 playable mode (``harmony_aware=True``): the guard additionally
+    penalizes sudden hand-position jumps between consecutive events and
+    needlessly stretched low-bass + high-melody grips when a cleaner
+    voicing exists (see :func:`_tuttut_entry_playable`). Melody peaks up
+    to fret 14 stay legal: the jump rule exempts positions the pitches
+    genuinely force (e.g. 14.1 / F#5 whose only position IS fret 14).
 
     Returns ``(fingerings, None)`` on full success; ``(fingerings,
     reason)`` when only some events could not be aligned or failed the
@@ -1702,6 +2144,7 @@ def _tuttut_fingerings(
     result: dict[int, dict[int, tuple[int, int]]] = {}
     mismatches = 0
     post_rejects = 0
+    prev_mean_fret: float | None = None
     for ev, notes in zip(events, chords):
         entry: dict[int, tuple[int, int]] = {}
         try:
@@ -1721,7 +2164,11 @@ def _tuttut_fingerings(
             mismatches += 1
             continue
         if max_fret_audio is not None and not _tuttut_entry_playable(
-            entry, max_fret_audio, max_span
+            entry,
+            max_fret_audio,
+            max_span,
+            prev_mean_fret=(prev_mean_fret if harmony_aware else None),
+            harmony_aware=harmony_aware,
         ):
             # The chosen frets are unplayable even though every MIDI pitch
             # passed the ceiling: omit the event so the caller's per-event
@@ -1729,6 +2176,10 @@ def _tuttut_fingerings(
             post_rejects += 1
             continue
         result[ev.start] = entry
+        if harmony_aware:
+            fretted = [fret for (_s, fret) in entry.values() if fret > 0]
+            if fretted:
+                prev_mean_fret = sum(fretted) / len(fretted)
     problems: list[str] = []
     if mismatches:
         problems.append(
@@ -1736,13 +2187,16 @@ def _tuttut_fingerings(
             "fretboard tuning does not cover every pitch)"
         )
     if post_rejects:
-        problems.append(
+        message = (
             f"the post-fingering playability guard rejected {post_rejects} of "
             f"{len(events)} events (assigned fret above the audio ceiling "
             f"{max_fret_audio}, a non-open fret span over {max_span} frets, or "
             f"a fret more than {_TUTTUT_FRET_JUMP_MAX} above the lowest "
             "available position)"
         )
+        if harmony_aware:
+            message += ", or a sudden hand-position jump or stretched grip with a cleaner voicing available"
+        problems.append(message)
     if problems:
         return result, (
             "; also ".join(problems)
@@ -1772,6 +2226,8 @@ def _tuttut_entry_playable(
     entry: dict[int, tuple[int, int]],
     max_fret_audio: int,
     max_span: int,
+    prev_mean_fret: float | None = None,
+    harmony_aware: bool = False,
 ) -> bool:
     """Post-fingering playability check on tuttut's ACTUAL assigned frets.
 
@@ -1825,6 +2281,46 @@ def _tuttut_entry_playable(
     for pitch, (_string, fret) in entry.items():
         if fret > _min_available_fret(pitch) + _TUTTUT_FRET_JUMP_MAX:
             return False
+    if harmony_aware and fretted:
+        # v3.2 playable-mode ergonomic additions:
+        # * Hand-position continuity: a sudden jump of the mean fretted
+        #   fret between consecutive events is rejected unless the pitches
+        #   genuinely force the new position (a fretted note within 2
+        #   frets of its own minimum anchors the hand there) -- e.g.
+        #   14.1 (F#5), whose only position IS fret 14, is always kept.
+        # * Low-bass + high-melody spread: a grip whose fretted notes span
+        #   >= 3 strings AND >= 3 frets is only kept when some fretted
+        #   note is pinned within 2 frets of its own minimum -- i.e. NO
+        #   cleaner voicing/open string exists for it. This is exactly the
+        #   two-note playable G2+B4 case: standard tuning has exactly ONE
+        #   G2 (3.6) and 7.1 is already B4's closest position, so the
+        #   forced grip (3.6 7.1) survives untouched; the rule only
+        #   rejects stretches a lower placement could have avoided.
+        mean_fret = sum(fretted) / len(fretted)
+        if (
+            prev_mean_fret is not None
+            and abs(mean_fret - prev_mean_fret) > _POSITION_JUMP_MAX
+        ):
+            forced = any(
+                fret <= _min_available_fret(pitch) + 2
+                for pitch, (_string, fret) in entry.items()
+                if fret > 0
+            )
+            if not forced:
+                return False
+        strings = sorted(s for (s, f) in entry.values() if f > 0)
+        if (
+            len(strings) >= 2
+            and strings[-1] - strings[0] >= 3
+            and max(fretted) - min(fretted) >= 3
+        ):
+            forced = any(
+                fret <= _min_available_fret(pitch) + 2
+                for pitch, (_string, fret) in entry.items()
+                if fret > 0
+            )
+            if not forced:
+                return False
     return True
 
 
@@ -1947,6 +2443,153 @@ def _beats_new_note_span(
     return max(frets) - min(frets)
 
 
+def _truncate_clashing_ties(
+    active: dict[int, _ActiveSpan],
+    t: int,
+    ev: _Event | None,
+    fingerings: dict[int, dict[int, tuple[int, int]]],
+    harmony: HarmonyInfo,
+    roles: dict[int, dict[int, str]] | None,
+    span_limit: int | None,
+) -> int:
+    """Dual-trigger carried-tie truncation (playable arrangement mode).
+
+    Trigger (a) playability: the non-open fretted span of the beat's
+    freshly struck notes (taken from their NATURAL fingerings, before
+    placement/re-fingering) plus the fretted carried ties exceeds the
+    position-aware span limit (frets 1-5, where inter-fret spacing is
+    physically widest: the tighter ``min(span_limit, 4)``; frets 6-14,
+    where the frets sit closer together: the full ``span_limit``). Open-
+    string ties (fret 0) never count toward the span, exactly like every
+    other span rule. When the fresh notes ALONE already exceed the limit
+    nothing is cut -- fresh notes always win -- and when cutting helps,
+    the fretted tie farthest from the fresh cluster goes first.
+
+    Trigger (b) harmony: a carried tie sounding
+
+    * a minor 2nd / compound minor 9th against a freshly struck note
+      (the ``B3``-into-``C5`` / carried-or-folded ``B2``-into-``C3`` mud
+      family) -- EXCEPT a legitimate active chord-tone pair (e.g. a
+      carried B against a fresh inner C inside a sounding Cmaj7, judged
+      on the combined sonority): the cut targets clashes where the tie
+      meets the fresh melody/bass anchors or at least one note is
+      non-chord, or
+    * a tritone against a fresh note while being NON-CHORD in the chord
+      the fresh notes form (the ``D#3``-carried-into-``A3+A4`` bleed;
+      interval-only fallback when no chord was inferred: tritone over the
+      fresh bass), or
+    * an INNER voice ringing across a chord-root change (barline bleed;
+      skipped in sparse windows where no clear chord was inferred)
+
+    is cut at ``t``. Freshly struck melody/bass notes are never dropped --
+    the tie always loses. Terminated spans stop sounding at ``t`` with
+    ``span.start < t`` guaranteed, so no zero-length span can ever be
+    produced; their earlier rendered ties stay valid, and the validator's
+    "tie on string X has no matching note in the previous beat" rule
+    guarantees no orphan ``-.s`` continuations. Returns how many ties
+    were cut.
+    """
+    carried = [s for s in active.values() if s.start < t]
+    if not carried:
+        return 0
+    cut = 0
+
+    # --- (a) fretted-span trigger ------------------------------------------
+    if span_limit is not None and ev is not None:
+        fresh_frets: list[int] = []
+        for n in ev.notes:
+            placement = fingerings.get(t, {}).get(n.pitch)
+            if placement is not None and placement[1] > 0:
+                fresh_frets.append(placement[1])
+        if fresh_frets and max(fresh_frets) - min(fresh_frets) <= span_limit:
+            fretted_carried = [s for s in carried if s.fret > 0]
+            combined = fresh_frets + [s.fret for s in fretted_carried]
+            if len(combined) >= 2:
+                # Position-aware limit: frets 1-5 are physically the
+                # widest spacing (tighter limit), 6-14 narrower (full).
+                limit = span_limit
+                if min(combined) <= _LOW_POSITION_MAX_FRET:
+                    limit = min(span_limit, 4)
+                center = sum(fresh_frets) / len(fresh_frets)
+                while fretted_carried:
+                    lo = min(min(fresh_frets), min(s.fret for s in fretted_carried))
+                    hi = max(max(fresh_frets), max(s.fret for s in fretted_carried))
+                    if hi - lo <= limit:
+                        break
+                    victim = max(
+                        fretted_carried,
+                        key=lambda s: (abs(s.fret - center), s.velocity, s.pitch),
+                    )
+                    victim.end = t
+                    active.pop(victim.string, None)
+                    fretted_carried.remove(victim)
+                    cut += 1
+
+    # --- (b) harmony trigger -------------------------------------------------
+    fresh_pitches = [n.pitch for n in ev.notes] if ev is not None else []
+    chord_now = harmony.chord_at(t)
+    for span in [s for s in active.values() if s.start < t]:
+        clash = False
+        for fresh_pitch in fresh_pitches:
+            if not is_minor_second(span.pitch, fresh_pitch):
+                continue
+            # Exempt a legitimate active chord-tone pair (e.g. a carried B
+            # against a fresh inner C inside a sounding Cmaj7, judged on
+            # the combined sonority): the m2/m9 cut targets clashes where
+            # the tie meets the fresh melody/bass anchors or at least one
+            # of the two notes is non-chord.
+            fresh_role = (roles or {}).get(t, {}).get(fresh_pitch, "inner")
+            if fresh_role == "inner":
+                sounding = infer_chord_from_pitches(
+                    list(fresh_pitches) + [span.pitch]
+                )
+                if (
+                    sounding is not None
+                    and sounding.root_pc is not None
+                    and span.pitch % 12 in sounding.pcs
+                    and fresh_pitch % 12 in sounding.pcs
+                ):
+                    continue  # chord-internal m2: keep the tie
+            clash = True
+            break
+        if not clash and fresh_pitches:
+            # Judge the tie against the chord the FRESH notes form, not the
+            # windowed chord (which includes the tie itself and would
+            # "legitimize" it as a chord tone, e.g. sustained D#3 turning
+            # A3+A4 into "D#dim").
+            fresh_chord = infer_chord_from_pitches(fresh_pitches)
+            non_chord = fresh_chord is None or (
+                fresh_chord.root_pc is not None
+                and span.pitch % 12 not in fresh_chord.pcs
+            )
+            if non_chord:
+                for fresh_pitch in fresh_pitches:
+                    if is_tritone(span.pitch, fresh_pitch):
+                        clash = True
+                        break
+                if not clash and fresh_chord is None and chord_now is None:
+                    # Interval-only fallback (no chord inferred at all): a
+                    # carried tritone over the fresh bass is virtually always
+                    # wrong in this genre (e.g. D#3 ringing over A3+A4).
+                    if is_tritone(span.pitch, min(fresh_pitches)):
+                        clash = True
+        if not clash:
+            chord_prev = harmony.chord_at(t - 1)
+            if (
+                chord_prev is not None
+                and chord_now is not None
+                and chord_now.root_pc != chord_prev.root_pc
+                and (roles or {}).get(span.start, {}).get(span.pitch) == "inner"
+            ):
+                # Inner-voice tie ringing across a chord change.
+                clash = True
+        if clash:
+            span.end = t
+            active.pop(span.string, None)
+            cut += 1
+    return cut
+
+
 def _build_segments(
     events: list[_Event],
     fingerings: dict[int, dict[int, tuple[int, int]]],
@@ -1956,6 +2599,9 @@ def _build_segments(
     warnings: list[str],
     max_carried_ties: int | None = None,
     refinger_limits: tuple[int, int] | None = None,
+    harmony: HarmonyInfo | None = None,
+    roles: dict[int, dict[int, str]] | None = None,
+    tie_span: int | None = None,
 ) -> list[_Segment]:
     """Slice quantized notes into measure-safe beats with ties and dots.
 
@@ -1989,6 +2635,20 @@ def _build_segments(
     blocking tie is terminated instead so the note keeps its natural
     position. Without it (direct ``.mid`` uploads) the relaxed historical
     guards apply and the output is unchanged.
+
+    v3.2 playable mode (``harmony`` supplied): the DUAL-TRIGGER tie
+    truncation (:func:`_truncate_clashing_ties`) runs at every change
+    point and at every barline-starting piece, right after the historical
+    carried-tie cap and BEFORE new notes claim their strings, so freed
+    strings are immediately available to low-position fingerings. A
+    carried tie is cut when (a) its fretted position together with the
+    freshly struck notes exceeds the position-aware span (``tie_span``;
+    open strings never count), or (b) it sounds a minor 2nd/9th against
+    a fresh note, a non-chord tritone against the fresh chord, or an
+    inner voice ringing across a chord change. Freshly struck melody/bass
+    notes always win over old ties. Melody-role collision re-fingerings
+    may go up to fret 14 (``_PLAYABLE_MELODY_MAX_FRET``); inner/bass
+    re-fingerings keep the historical fret-12 cap.
     """
     if not events:
         return []
@@ -2004,6 +2664,7 @@ def _build_segments(
     terminations = 0
     fret_cap_terminations = 0
     stale_tie_drops = 0
+    harmony_tie_cuts = 0
     carried_tie_cap = (
         max(2, int(max_carried_ties)) if max_carried_ties is not None else None
     )
@@ -2018,6 +2679,18 @@ def _build_segments(
         # immediately available to low-position fingerings.
         if carried_tie_cap is not None:
             stale_tie_drops += _cap_carried_ties(active, t, carried_tie_cap)
+        # v3.2 playable mode: dual-trigger tie truncation (span + harmony),
+        # also before placement so freed strings help the new fingerings.
+        if harmony is not None:
+            harmony_tie_cuts += _truncate_clashing_ties(
+                active,
+                t,
+                events_by_start.get(t),
+                fingerings,
+                harmony,
+                roles,
+                tie_span,
+            )
 
         ev = events_by_start.get(t)
         if ev is not None:
@@ -2049,8 +2722,20 @@ def _build_segments(
                         if refinger_limits is not None
                         else _MAX_FRET_JUMP
                     )
+                    # v3.2: melody-role notes may re-finger up to fret 14
+                    # (high melody peaks are legal positions); inner/bass
+                    # notes keep the historical fret-12 cap.
+                    note_role = (roles or {}).get(t, {}).get(note.pitch)
                     alternative = _free_fingering(
-                        note.pitch, occupied, base_fret, max_fret_jump=jump_limit
+                        note.pitch,
+                        occupied,
+                        base_fret,
+                        max_fret_jump=jump_limit,
+                        max_fret=(
+                            _PLAYABLE_MELODY_MAX_FRET
+                            if note_role == "melody" and roles is not None
+                            else _FREE_FINGERING_MAX_FRET
+                        ),
                     )
                     if alternative is not None and refinger_limits is not None:
                         if (
@@ -2111,6 +2796,29 @@ def _build_segments(
                     content = _active_content(active, t)
                     if not content:
                         break
+            if (
+                harmony is not None
+                and cursor % measure_units == 0
+                and cursor != t
+            ):
+                # v3.2 playable mode: re-evaluate carried ties at the
+                # barline too -- a tie ringing across a chord/bass change
+                # on the downbeat is the classic "inharmonious barline
+                # bleed" (e.g. 7.1 tied across the barline into 1.2).
+                cut = _truncate_clashing_ties(
+                    active,
+                    cursor,
+                    events_by_start.get(cursor),
+                    fingerings,
+                    harmony,
+                    roles,
+                    tie_span,
+                )
+                if cut:
+                    harmony_tie_cuts += cut
+                    content = _active_content(active, t)
+                    if not content:
+                        break
             for base, dots in _split_dotted(piece_end - cursor, max_units):
                 covered = _dot_units(base, dots)
                 piece_content = (
@@ -2156,6 +2864,13 @@ def _build_segments(
             f"{carried_tie_cap} carried-over ties per beat, including beats "
             "that start at a barline, are kept: bass, highest, and most "
             "recent) to free strings for new notes and improve readability."
+        )
+    if harmony_tie_cuts:
+        warnings.append(
+            f"Arrangement: cut {harmony_tie_cuts} carried ties that clashed "
+            "harmonically (m2/m9/non-chord tritone against new notes or a "
+            "chord change) or exceeded the playable fret span together with "
+            "newly struck notes (playable arrangement)."
         )
     if carried_tie_cap is not None and instrument == "guitar":
         segments = _coalesce_pure_tie_segments(segments, measure_units, max_units)
@@ -2211,9 +2926,19 @@ def _coalesce_pure_tie_segments(
 
 
 def _enforce_unique_strings(
-    segments: list[_Segment], instrument: str, warnings: list[str]
+    segments: list[_Segment],
+    instrument: str,
+    warnings: list[str],
+    prefer_fresh: bool = False,
 ) -> None:
-    """Final defensive check: at most one note per string per beat (guitar)."""
+    """Final defensive check: at most one note per string per beat (guitar).
+
+    v3.2 playable mode (``prefer_fresh=True``) resolves a same-string
+    collision in favor of the freshly struck note over a carried tie -- an
+    old tie never evicts a new melody/bass note (historically the louder
+    note won, which could let a decaying tie kill a fresh melody note).
+    Faithful mode keeps the velocity rule byte-for-byte.
+    """
     if instrument != "guitar":
         return
     dropped = 0
@@ -2221,7 +2946,12 @@ def _enforce_unique_strings(
         best: dict[int, _SegmentNote] = {}
         for c in seg.content:
             cur = best.get(c.string)
-            if cur is None or c.velocity > cur.velocity:
+            if cur is None:
+                best[c.string] = c
+            elif prefer_fresh and c.tie != cur.tie:
+                if not c.tie:
+                    best[c.string] = c
+            elif c.velocity > cur.velocity:
                 best[c.string] = c
         if len(best) != len(seg.content):
             dropped += len(seg.content) - len(best)
